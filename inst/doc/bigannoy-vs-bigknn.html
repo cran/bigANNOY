@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>bigANNOY Versus bigKNN</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>bigANNOY Versus bigKNN</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{bigANNOY Versus bigKNN}
+%\VignetteEncoding{UTF-8}
+-->
+<p><code>bigANNOY</code> and <code>bigKNN</code> are meant to complement each other, not compete for the
+same role.</p>
+<ul>
+<li><code>bigKNN</code> gives you <strong>exact Euclidean neighbours</strong></li>
+<li><code>bigANNOY</code> gives you <strong>fast approximate neighbours through persisted Annoy
+indexes</strong></li>
+</ul>
+<p>That makes them a natural pair:</p>
+<ul>
+<li>use <code>bigKNN</code> when exactness is the requirement</li>
+<li>use <code>bigANNOY</code> when scale and latency matter more than perfect exactness</li>
+<li>use them together when you want a ground-truth baseline for evaluating an
+approximate workflow</li>
+</ul>
+<p>This vignette explains how to think about that split and how to compare the two
+packages in practice.</p>
+<h2 id="sec:the-core-difference">The Core Difference</h2>
+<p>At a high level, the packages answer slightly different questions.</p>
+<p><code>bigKNN</code> asks:</p>
+<ul>
+<li>what are the exact Euclidean nearest neighbours of each query row?</li>
+</ul>
+<p><code>bigANNOY</code> asks:</p>
+<ul>
+<li>what are very likely nearest neighbours of each query row, found through an
+approximate Annoy index?</li>
+</ul>
+<p>That distinction has consequences:</p>
+<ul>
+<li>exact search is the correctness baseline</li>
+<li>approximate search is the operational speed/scale path</li>
+<li>exact search is usually the right benchmark target for Euclidean workloads</li>
+</ul>
+<h2 id="sec:when-to-use-which-package">When To Use Which Package</h2>
+<p>Use <code>bigKNN</code> when:</p>
+<ul>
+<li>exact Euclidean neighbours are required</li>
+<li>the result itself is a scientific or statistical reference quantity</li>
+<li>you need a benchmark ground truth for recall measurement</li>
+<li>approximation is not acceptable for the downstream task</li>
+</ul>
+<p>Use <code>bigANNOY</code> when:</p>
+<ul>
+<li>query latency matters more than exactness</li>
+<li>reference data is large enough that approximate search is operationally
+attractive</li>
+<li>you want a persisted Annoy index that can be reopened and reused</li>
+<li>a small loss in recall is acceptable in exchange for speed</li>
+</ul>
+<p>In other words:</p>
+<ul>
+<li><code>bigKNN</code> is the answer when the question is “what is exactly correct?”</li>
+<li><code>bigANNOY</code> is the answer when the question is “what is fast enough while
+still good enough?”</li>
+</ul>
+<h2 id="sec:shared-result-shape">Shared Result Shape</h2>
+<p>One of the most useful design choices in <code>bigANNOY</code> is that its result object
+is intentionally aligned with <code>bigKNN</code>.</p>
+<p>The returned components are conceptually parallel:</p>
+<ul>
+<li><code>index</code></li>
+<li><code>distance</code></li>
+<li><code>k</code></li>
+<li><code>metric</code></li>
+<li><code>n_ref</code></li>
+<li><code>n_query</code></li>
+<li><code>exact</code></li>
+<li><code>backend</code></li>
+</ul>
+<p>For <code>bigANNOY</code>, <code>exact = FALSE</code> and <code>backend = &quot;annoy&quot;</code>.</p>
+<p>That shared shape matters because it makes these workflows much simpler:</p>
+<ul>
+<li>row-by-row comparison of neighbour ids</li>
+<li>inspection of distance matrices under the same indexing conventions</li>
+<li>recall-at-<code>k</code> comparisons against an exact Euclidean baseline</li>
+<li>swapping exact and approximate results into the same downstream code more
+easily</li>
+</ul>
+<h2 id="sec:load-the-packages-you-need">Load the Packages You Need</h2>
+<p>This vignette always uses <code>bigANNOY</code>. The <code>bigKNN</code> parts are optional and only
+run when <code>bigKNN</code> is installed.</p>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:a-small-comparison-dataset">A Small Comparison Dataset</h2>
+<p>We will create a small reference matrix and a separate query matrix. This is
+large enough to show the workflow clearly without making the vignette slow.</p>
+<pre><code class="language-r">compare_dir &lt;- tempfile(&quot;bigannoy-vs-bigknn-&quot;)
+dir.create(compare_dir, recursive = TRUE, showWarnings = FALSE)
+
+ref_dense &lt;- matrix(rnorm(120 * 6), nrow = 120, ncol = 6)
+query_dense &lt;- matrix(rnorm(15 * 6), nrow = 15, ncol = 6)
+
+ref_big &lt;- as.big.matrix(ref_dense)
+dim(ref_big)
+</code></pre>
+<pre><code>#&gt; [1] 120   6
+</code></pre>
+<pre><code class="language-r">dim(query_dense)
+</code></pre>
+<pre><code>#&gt; [1] 15  6
+</code></pre>
+<h2 id="sec:approximate-search-with-bigannoy">Approximate Search with bigANNOY</h2>
+<p><code>bigANNOY</code> first builds an Annoy index and then searches that persisted index.</p>
+<pre><code class="language-r">annoy_index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = file.path(compare_dir, &quot;ref.ann&quot;),
+  metric = &quot;euclidean&quot;,
+  n_trees = 20L,
+  seed = 123L,
+  load_mode = &quot;eager&quot;
+)
+
+approx_result &lt;- annoy_search_bigmatrix(
+  annoy_index,
+  query = query_dense,
+  k = 5L,
+  search_k = 100L
+)
+
+names(approx_result)
+</code></pre>
+<pre><code>#&gt; [1] &quot;index&quot;    &quot;distance&quot; &quot;k&quot;        &quot;metric&quot;   &quot;n_ref&quot;    &quot;n_query&quot;  &quot;exact&quot;   
+#&gt; [8] &quot;backend&quot; 
+</code></pre>
+<pre><code class="language-r">approx_result$exact
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">approx_result$backend
+</code></pre>
+<pre><code>#&gt; [1] &quot;annoy&quot;
+</code></pre>
+<pre><code class="language-r">approx_result$index[1:3, ]
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">107</td>
+<td align="right">58</td>
+<td align="right">97</td>
+<td align="right">102</td>
+<td align="right">95</td>
+</tr>
+<tr>
+<td align="right">47</td>
+<td align="right">21</td>
+<td align="right">43</td>
+<td align="right">92</td>
+<td align="right">33</td>
+</tr>
+<tr>
+<td align="right">85</td>
+<td align="right">111</td>
+<td align="right">62</td>
+<td align="right">89</td>
+<td align="right">8</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(approx_result$distance[1:3, ], 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1.973</td>
+<td align="right">2.083</td>
+<td align="right">2.116</td>
+<td align="right">2.122</td>
+<td align="right">2.139</td>
+</tr>
+<tr>
+<td align="right">1.736</td>
+<td align="right">2.032</td>
+<td align="right">2.088</td>
+<td align="right">2.394</td>
+<td align="right">2.497</td>
+</tr>
+<tr>
+<td align="right">0.945</td>
+<td align="right">1.120</td>
+<td align="right">1.267</td>
+<td align="right">1.292</td>
+<td align="right">1.315</td>
+</tr>
+</tbody>
+</table>
+<p>This is the standard approximate Euclidean workflow in <code>bigANNOY</code>.</p>
+<h2 id="sec:exact-search-with-bigknn-when-available">Exact Search with bigKNN When Available</h2>
+<p>If <code>bigKNN</code> is installed, the exact Euclidean comparison is straightforward
+because the result structure is deliberately similar.</p>
+<pre><code class="language-r">if (length(find.package(&quot;bigKNN&quot;, quiet = TRUE)) &gt; 0L) {
+  knn_bigmatrix &lt;- get(&quot;knn_bigmatrix&quot;, envir = asNamespace(&quot;bigKNN&quot;))
+
+  exact_result &lt;- knn_bigmatrix(
+    ref_big,
+    query = query_dense,
+    k = 5L,
+    metric = &quot;euclidean&quot;,
+    block_size = 64L,
+    exclude_self = FALSE
+  )
+
+  list(
+    names = names(exact_result),
+    exact = exact_result$exact,
+    backend = exact_result$backend,
+    index_head = exact_result$index[1:3, ],
+    distance_head = round(exact_result$distance[1:3, ], 3)
+  )
+} else {
+  &quot;bigKNN is not installed in this session, so the exact comparison example is skipped.&quot;
+}
+</code></pre>
+<pre><code>#&gt; $names
+#&gt; [1] &quot;index&quot;    &quot;distance&quot; &quot;k&quot;        &quot;metric&quot;   &quot;n_ref&quot;    &quot;n_query&quot;  &quot;exact&quot;   
+#&gt; [8] &quot;backend&quot; 
+#&gt; 
+#&gt; $exact
+#&gt; [1] TRUE
+#&gt; 
+#&gt; $backend
+#&gt; [1] &quot;bruteforce&quot;
+#&gt; 
+#&gt; $index_head
+#&gt;      [,1] [,2] [,3] [,4] [,5]
+#&gt; [1,]  107   58   97  102   95
+#&gt; [2,]   47   21   43   92   33
+#&gt; [3,]   85  111   62   73   89
+#&gt; 
+#&gt; $distance_head
+#&gt;       [,1]  [,2]  [,3]  [,4]  [,5]
+#&gt; [1,] 1.973 2.083 2.116 2.122 2.139
+#&gt; [2,] 1.736 2.032 2.088 2.394 2.497
+#&gt; [3,] 0.945 1.120 1.267 1.274 1.292
+#&gt; 
+</code></pre>
+<p>The exact result uses the same high-level structure, but now <code>exact</code> is
+expected to be <code>TRUE</code> and the backend identifies the exact search path.</p>
+<h2 id="sec:what-does-aligned-result-shape-buy-you">What Does “Aligned Result Shape” Buy You?</h2>
+<p>The aligned result shape means you can compare exact and approximate neighbour
+sets directly when <code>metric = &quot;euclidean&quot;</code> and both were run with the same <code>k</code>.</p>
+<p>When <code>bigKNN</code> is available, a simple overlap-style recall comparison looks like
+this:</p>
+<pre><code class="language-r">if (length(find.package(&quot;bigKNN&quot;, quiet = TRUE)) &gt; 0L) {
+  knn_bigmatrix &lt;- get(&quot;knn_bigmatrix&quot;, envir = asNamespace(&quot;bigKNN&quot;))
+
+  exact_result &lt;- knn_bigmatrix(
+    ref_big,
+    query = query_dense,
+    k = 5L,
+    metric = &quot;euclidean&quot;,
+    block_size = 64L,
+    exclude_self = FALSE
+  )
+
+  recall_at_5 &lt;- mean(vapply(seq_len(nrow(query_dense)), function(i) {
+    length(intersect(approx_result$index[i, ], exact_result$index[i, ])) / 5
+  }, numeric(1L)))
+
+  recall_at_5
+} else {
+  &quot;Recall example skipped because bigKNN is not installed.&quot;
+}
+</code></pre>
+<pre><code>#&gt; [1] 0.9866667
+</code></pre>
+<p>That is the core evaluation pattern:</p>
+<ul>
+<li><code>bigKNN</code> provides the exact answer</li>
+<li><code>bigANNOY</code> provides the approximate answer</li>
+<li>the overlap between the two tells you how much quality you are giving up</li>
+</ul>
+<h2 id="sec:why-bigannoy-still-matters-when-bigknn-exists">Why bigANNOY Still Matters When bigKNN Exists</h2>
+<p>If exact search exists, why use approximate search at all?</p>
+<p>Because operationally, the best answer is not always the exact answer.</p>
+<p><code>bigANNOY</code> adds capabilities that solve a different problem:</p>
+<ul>
+<li>persisted Annoy indexes that can be reopened across sessions</li>
+<li>approximate search that can be much more attractive for latency-sensitive
+workloads</li>
+<li>control over the build/search trade-off through <code>n_trees</code> and <code>search_k</code></li>
+<li>file-backed and descriptor-oriented workflows around <code>bigmemory</code></li>
+</ul>
+<p>So the two packages fit a common progression:</p>
+<ol>
+<li>use <code>bigKNN</code> to establish correctness and a benchmark baseline</li>
+<li>use <code>bigANNOY</code> to explore how much latency you can save</li>
+<li>compare recall against the exact baseline</li>
+<li>choose the operating point that is acceptable for the application</li>
+</ol>
+<h2 id="sec:benchmark-integration">Benchmark Integration</h2>
+<p>The benchmark helpers in <code>bigANNOY</code> already support this pairing directly for
+Euclidean workloads. If <code>bigKNN</code> is available, they can report exact timing and
+recall automatically.</p>
+<pre><code class="language-r">bench &lt;- benchmark_annoy_bigmatrix(
+  n_ref = 200L,
+  n_query = 20L,
+  n_dim = 6L,
+  k = 5L,
+  n_trees = 20L,
+  search_k = 100L,
+  metric = &quot;euclidean&quot;,
+  exact = length(find.package(&quot;bigKNN&quot;, quiet = TRUE)) &gt; 0L,
+  path_dir = compare_dir,
+  load_mode = &quot;eager&quot;
+)
+
+bench$summary[, c(
+  &quot;metric&quot;,
+  &quot;n_trees&quot;,
+  &quot;search_k&quot;,
+  &quot;build_elapsed&quot;,
+  &quot;search_elapsed&quot;,
+  &quot;exact_elapsed&quot;,
+  &quot;recall_at_k&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th align="right">exact_elapsed</th>
+<th align="right">recall_at_k</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td align="right">20</td>
+<td align="right">100</td>
+<td align="right">0.01</td>
+<td align="right">0.001</td>
+<td align="right">0</td>
+<td align="right">0.99</td>
+</tr>
+</tbody>
+</table>
+<p>This is usually the easiest way to decide whether an approximate search
+configuration is worth adopting.</p>
+<h2 id="sec:a-practical-decision-framework">A Practical Decision Framework</h2>
+<p>Here is a simple way to decide between the two packages for a Euclidean
+workflow.</p>
+<p>Start with <code>bigKNN</code> when:</p>
+<ul>
+<li>you need the exact answer</li>
+<li>you are still defining the benchmark target</li>
+<li>you do not yet know how much approximation your downstream task tolerates</li>
+</ul>
+<p>Move toward <code>bigANNOY</code> when:</p>
+<ul>
+<li>exact search is too slow for the intended query workload</li>
+<li>you want a persisted index that can be reopened repeatedly</li>
+<li>you have measured acceptable recall relative to the exact baseline</li>
+</ul>
+<p>Keep both in the workflow when:</p>
+<ul>
+<li>you want to monitor approximation quality over time</li>
+<li>you benchmark new <code>n_trees</code> or <code>search_k</code> settings</li>
+<li>you need a trustworthy exact baseline for evaluation or regression tests</li>
+</ul>
+<h2 id="sec:important-boundaries">Important Boundaries</h2>
+<p>There are also a few boundaries worth keeping clear:</p>
+<ul>
+<li><code>bigKNN</code> is the exact baseline only for Euclidean search</li>
+<li><code>bigANNOY</code> supports additional Annoy metrics beyond Euclidean</li>
+<li>recall comparisons against <code>bigKNN</code> only make sense for Euclidean workloads</li>
+<li>an approximate result can be operationally excellent even when it is not
+exactly identical to the true top-<code>k</code></li>
+</ul>
+<p>That last point is easy to forget. The question is not whether approximate
+search is exact. The question is whether the approximation quality is good
+enough for the application you care about.</p>
+<h2 id="sec:recap">Recap</h2>
+<p>The best way to think about the pair is:</p>
+<ul>
+<li><code>bigKNN</code> gives you exact Euclidean truth</li>
+<li><code>bigANNOY</code> gives you fast approximate search on top of persisted Annoy
+indexes</li>
+<li>the shared result shape makes comparison practical</li>
+<li>the benchmark helpers let you quantify the trade-off instead of guessing</li>
+</ul>
+<p>If you are beginning a new Euclidean workflow, a strong default is to start
+with <code>bigKNN</code> as the baseline, then move to <code>bigANNOY</code> once latency, scale, or
+persisted-index workflows become the limiting factor.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

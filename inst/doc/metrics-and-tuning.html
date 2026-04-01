@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Metrics and Tuning</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Metrics and Tuning</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{Metrics and Tuning}
+%\VignetteEncoding{UTF-8}
+-->
+<p><code>bigANNOY</code> exposes two kinds of choices that matter in practice:</p>
+<ul>
+<li>the <strong>metric</strong>, which defines what “near” means</li>
+<li>the <strong>tuning controls</strong>, which trade build cost, search cost, and search
+quality against one another</li>
+</ul>
+<p>This vignette walks through both with small concrete examples and then ends
+with a lightweight tuning workflow you can reuse on your own data.</p>
+<h2 id="sec:load-the-packages">Load the Packages</h2>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:a-small-dataset-for-metric-comparisons">A Small Dataset for Metric Comparisons</h2>
+<p>To make metric behavior easier to see, we will use a tiny reference set with a
+few deliberately different vector directions and magnitudes.</p>
+<pre><code class="language-r">tune_dir &lt;- tempfile(&quot;bigannoy-tuning-&quot;)
+dir.create(tune_dir, recursive = TRUE, showWarnings = FALSE)
+
+ref_labels &lt;- c(
+  &quot;unit_x&quot;,
+  &quot;double_x&quot;,
+  &quot;unit_y&quot;,
+  &quot;tilted_x&quot;,
+  &quot;unit_z&quot;,
+  &quot;diag_xy&quot;
+)
+
+ref_dense &lt;- matrix(
+  c(
+    1.0, 0.0, 0.0,
+    2.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.8, 0.2, 0.0,
+    0.0, 0.0, 1.0,
+    1.0, 1.0, 0.0
+  ),
+  ncol = 3,
+  byrow = TRUE
+)
+
+query_dense &lt;- matrix(
+  c(
+    1.0, 0.0, 0.0,
+    0.9, 0.1, 0.0
+  ),
+  ncol = 3,
+  byrow = TRUE
+)
+
+ref_big &lt;- as.big.matrix(ref_dense)
+
+data.frame(
+  index = seq_along(ref_labels),
+  label = ref_labels,
+  ref_dense,
+  row.names = NULL
+)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">index</th>
+<th>label</th>
+<th align="right">X1</th>
+<th align="right">X2</th>
+<th align="right">X3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td>unit_x</td>
+<td align="right">1.0</td>
+<td align="right">0.0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td>double_x</td>
+<td align="right">2.0</td>
+<td align="right">0.0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td align="right">3</td>
+<td>unit_y</td>
+<td align="right">0.0</td>
+<td align="right">1.0</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td>tilted_x</td>
+<td align="right">0.8</td>
+<td align="right">0.2</td>
+<td align="right">0</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td>unit_z</td>
+<td align="right">0.0</td>
+<td align="right">0.0</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">6</td>
+<td>diag_xy</td>
+<td align="right">1.0</td>
+<td align="right">1.0</td>
+<td align="right">0</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:supported-metrics">Supported Metrics</h2>
+<p><code>bigANNOY</code> currently supports:</p>
+<ul>
+<li><code>&quot;euclidean&quot;</code></li>
+<li><code>&quot;angular&quot;</code></li>
+<li><code>&quot;manhattan&quot;</code></li>
+<li><code>&quot;dot&quot;</code></li>
+</ul>
+<p>The most important rule of thumb is that <strong>distances are only directly
+comparable within the same metric</strong>. A Euclidean distance and an angular
+distance are not on the same scale and should not be interpreted as if they
+meant the same thing.</p>
+<h2 id="sec:compare-metrics-on-the-same-queries">Compare Metrics on the Same Queries</h2>
+<p>Here is the same search performed under all four metrics.</p>
+<pre><code class="language-r">metric_table &lt;- do.call(
+  rbind,
+  lapply(c(&quot;euclidean&quot;, &quot;angular&quot;, &quot;manhattan&quot;, &quot;dot&quot;), function(metric) {
+    index_path &lt;- file.path(tune_dir, sprintf(&quot;%s.ann&quot;, metric))
+
+    idx &lt;- annoy_build_bigmatrix(
+      ref_big,
+      path = index_path,
+      metric = metric,
+      n_trees = 20L,
+      seed = 123L,
+      load_mode = &quot;eager&quot;
+    )
+
+    res &lt;- annoy_search_bigmatrix(
+      idx,
+      query = query_dense,
+      k = 2L,
+      search_k = 100L
+    )
+
+    data.frame(
+      metric = metric,
+      q1_top1 = ref_labels[res$index[1, 1]],
+      q1_distance = round(res$distance[1, 1], 3),
+      q2_top1 = ref_labels[res$index[2, 1]],
+      q2_distance = round(res$distance[2, 1], 3),
+      stringsAsFactors = FALSE
+    )
+  })
+)
+
+metric_table
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>q1_top1</th>
+<th align="right">q1_distance</th>
+<th>q2_top1</th>
+<th align="right">q2_distance</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>unit_x</td>
+<td align="right">0</td>
+<td>tilted_x</td>
+<td align="right">0.141</td>
+</tr>
+<tr>
+<td>angular</td>
+<td>unit_x</td>
+<td align="right">0</td>
+<td>unit_x</td>
+<td align="right">0.111</td>
+</tr>
+<tr>
+<td>manhattan</td>
+<td>unit_x</td>
+<td align="right">0</td>
+<td>tilted_x</td>
+<td align="right">0.200</td>
+</tr>
+<tr>
+<td>dot</td>
+<td>double_x</td>
+<td align="right">2</td>
+<td>double_x</td>
+<td align="right">1.800</td>
+</tr>
+</tbody>
+</table>
+<p>Even on this toy example, the metric choice changes how rows are ranked.</p>
+<p>The practical interpretation is:</p>
+<ul>
+<li>use <code>&quot;euclidean&quot;</code> when straight-line distance in the original space is what
+you care about, and especially when you want the most direct comparison with
+<code>bigKNN</code></li>
+<li>use <code>&quot;angular&quot;</code> when vector direction matters more than magnitude</li>
+<li>use <code>&quot;manhattan&quot;</code> when coordinatewise absolute deviations are a more natural
+notion of difference than Euclidean distance</li>
+<li>use <code>&quot;dot&quot;</code> when inner-product style ranking is closer to the scoring rule
+you want</li>
+</ul>
+<p>For non-Euclidean metrics, treat the returned <code>distance</code> matrix as the
+Annoy-backend distance for that metric rather than as something you can compare
+directly to Euclidean values.</p>
+<h2 id="sec:build-time-controls">Build-Time Controls</h2>
+<p>The most important build-time controls are:</p>
+<ul>
+<li><code>n_trees</code></li>
+<li><code>seed</code></li>
+<li><code>build_threads</code></li>
+<li><code>block_size</code></li>
+<li><code>load_mode</code></li>
+</ul>
+<h3 id="sec:n-trees">n_trees</h3>
+<p><code>n_trees</code> is the main quality-versus-build-cost knob at index build time.</p>
+<ul>
+<li>more trees usually improve search quality</li>
+<li>more trees usually increase build time and index size</li>
+<li>very small trees are useful for quick experiments but often not for final
+production settings</li>
+</ul>
+<h3 id="sec:seed">seed</h3>
+<p><code>seed</code> makes index construction reproducible. This is especially useful when
+you are benchmarking different settings and want to reduce one source of
+variation between runs.</p>
+<h3 id="sec:build-threads">build_threads</h3>
+<p><code>build_threads</code> is passed to the native C++ backend.</p>
+<ul>
+<li><code>-1L</code> means “use Annoy’s default”</li>
+<li>positive integers request an explicit build-thread count</li>
+<li>the debug-only R backend ignores this control</li>
+</ul>
+<h3 id="sec:block-size_1">block_size</h3>
+<p><code>block_size</code> controls how many rows are processed per streamed block while
+building and searching. This is mostly an execution-behavior knob, not a
+quality knob.</p>
+<ul>
+<li>smaller blocks can reduce transient memory pressure</li>
+<li>larger blocks can reduce overhead in some workloads</li>
+</ul>
+<h3 id="sec:load-mode">load_mode</h3>
+<p><code>load_mode</code> controls session behavior, not search quality:</p>
+<ul>
+<li><code>&quot;lazy&quot;</code> delays opening the native handle until first search</li>
+<li><code>&quot;eager&quot;</code> opens the handle immediately</li>
+</ul>
+<p>Here is a simple side-by-side example.</p>
+<pre><code class="language-r">lazy_index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = file.path(tune_dir, &quot;lazy.ann&quot;),
+  metric = &quot;euclidean&quot;,
+  n_trees = 8L,
+  seed = 123L,
+  load_mode = &quot;lazy&quot;
+)
+
+eager_index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = file.path(tune_dir, &quot;eager.ann&quot;),
+  metric = &quot;euclidean&quot;,
+  n_trees = 25L,
+  seed = 123L,
+  load_mode = &quot;eager&quot;
+)
+
+c(
+  lazy_loaded = annoy_is_loaded(lazy_index),
+  eager_loaded = annoy_is_loaded(eager_index)
+)
+</code></pre>
+<pre><code>#&gt;  lazy_loaded eager_loaded 
+#&gt;        FALSE         TRUE 
+</code></pre>
+<h2 id="sec:query-time-controls">Query-Time Controls</h2>
+<p>The most important search-time controls are:</p>
+<ul>
+<li><code>k</code></li>
+<li><code>search_k</code></li>
+<li><code>block_size</code></li>
+<li><code>prefault</code></li>
+</ul>
+<h3 id="sec:k">k</h3>
+<p><code>k</code> is simply the number of neighbours you want returned. It changes the shape
+of the result and the amount of work the search must do.</p>
+<h3 id="sec:search-k">search_k</h3>
+<p><code>search_k</code> is the main quality-versus-search-cost knob at query time.</p>
+<ul>
+<li>larger values usually improve search quality</li>
+<li>larger values usually increase search time</li>
+<li><code>-1L</code> lets Annoy use its default search budget</li>
+</ul>
+<p>When you start tuning, this is usually the first knob to increase.</p>
+<h3 id="sec:block-size_2">block_size</h3>
+<p>At search time, <code>block_size</code> controls how many query rows are processed per
+block. As with build-time blocking, this affects execution behavior more than
+quality.</p>
+<h3 id="sec:prefault">prefault</h3>
+<p><code>prefault</code> controls how the persisted Annoy index is loaded by the native
+backend. It can be useful for repeated search workloads on some platforms, but
+it is not guaranteed to have the same effect everywhere.</p>
+<pre><code class="language-r">reopened &lt;- annoy_open_index(
+  eager_index$path,
+  prefault = TRUE,
+  load_mode = &quot;eager&quot;
+)
+
+result &lt;- annoy_search_bigmatrix(
+  reopened,
+  query = query_dense,
+  k = 2L,
+  search_k = 100L,
+  prefault = TRUE
+)
+</code></pre>
+<p>Because <code>prefault</code> depends on platform and OS support, it is best treated as a
+workload-specific optimization rather than as a universal default.</p>
+<h2 id="sec:use-the-benchmark-helpers-to-tune-n-trees-and-search-k">Use the Benchmark Helpers to Tune n_trees and search_k</h2>
+<p>Once you know which metric is appropriate, the next question is usually how far
+to push <code>n_trees</code> and <code>search_k</code>.</p>
+<p>The benchmark helpers are the easiest way to study that trade-off.</p>
+<pre><code class="language-r">if (length(find.package(&quot;bigKNN&quot;, quiet = TRUE)) &gt; 0L) {
+  tuning_suite &lt;- benchmark_annoy_recall_suite(
+    n_ref = 200L,
+    n_query = 20L,
+    n_dim = 6L,
+    k = 3L,
+    n_trees = c(5L, 20L),
+    search_k = c(-1L, 50L, 200L),
+    metric = &quot;euclidean&quot;,
+    exact = TRUE,
+    path_dir = tune_dir
+  )
+
+  tuning_suite$summary[, c(
+    &quot;n_trees&quot;,
+    &quot;search_k&quot;,
+    &quot;build_elapsed&quot;,
+    &quot;search_elapsed&quot;,
+    &quot;recall_at_k&quot;
+  )]
+} else {
+  tuning_suite &lt;- benchmark_annoy_recall_suite(
+    n_ref = 200L,
+    n_query = 20L,
+    n_dim = 6L,
+    k = 3L,
+    n_trees = c(5L, 20L),
+    search_k = c(-1L, 50L, 200L),
+    metric = &quot;euclidean&quot;,
+    exact = FALSE,
+    path_dir = tune_dir
+  )
+
+  tuning_suite$summary[, c(
+    &quot;n_trees&quot;,
+    &quot;search_k&quot;,
+    &quot;build_elapsed&quot;,
+    &quot;search_elapsed&quot;
+  )]
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th align="right">recall_at_k</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">5</td>
+<td align="right">-1</td>
+<td align="right">0.006</td>
+<td align="right">0.001</td>
+<td align="right">0.683</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">50</td>
+<td align="right">0.006</td>
+<td align="right">0.001</td>
+<td align="right">0.967</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">200</td>
+<td align="right">0.006</td>
+<td align="right">0.000</td>
+<td align="right">1.000</td>
+</tr>
+<tr>
+<td align="right">20</td>
+<td align="right">-1</td>
+<td align="right">0.010</td>
+<td align="right">0.000</td>
+<td align="right">0.967</td>
+</tr>
+<tr>
+<td align="right">20</td>
+<td align="right">50</td>
+<td align="right">0.010</td>
+<td align="right">0.000</td>
+<td align="right">0.967</td>
+</tr>
+<tr>
+<td align="right">20</td>
+<td align="right">200</td>
+<td align="right">0.010</td>
+<td align="right">0.000</td>
+<td align="right">1.000</td>
+</tr>
+</tbody>
+</table>
+<p>That table is the practical center of most tuning work:</p>
+<ul>
+<li>if recall is available, compare it against search time</li>
+<li>if recall is not available yet, compare build and search timing first</li>
+<li>only benchmark metrics against each other when those metrics make sense for
+the same modelling problem</li>
+</ul>
+<h2 id="sec:package-level-defaults">Package-Level Defaults</h2>
+<p><code>bigANNOY</code> also exposes a few package options that are useful in repeated
+tuning sessions.</p>
+<pre><code class="language-r">list(
+  block_size_default = getOption(&quot;bigANNOY.block_size&quot;, 1024L),
+  progress_default = getOption(&quot;bigANNOY.progress&quot;, FALSE),
+  backend_default = getOption(&quot;bigANNOY.backend&quot;, &quot;cpp&quot;)
+)
+</code></pre>
+<pre><code>#&gt; $block_size_default
+#&gt; [1] 1024
+#&gt; 
+#&gt; $progress_default
+#&gt; [1] FALSE
+#&gt; 
+#&gt; $backend_default
+#&gt; [1] &quot;cpp&quot;
+#&gt; 
+</code></pre>
+<p>In practice:</p>
+<ul>
+<li>set <code>options(bigANNOY.block_size = ...)</code> when you want a session-wide block
+size default</li>
+<li>set <code>options(bigANNOY.progress = TRUE)</code> when you want progress messages
+during long runs</li>
+<li>keep the native C++ backend as the default for real performance work</li>
+</ul>
+<h2 id="sec:a-practical-tuning-pattern">A Practical Tuning Pattern</h2>
+<p>A useful workflow is:</p>
+<ol>
+<li>choose the metric that best matches the meaning of similarity in your data</li>
+<li>start with moderate <code>n_trees</code> and a modest <code>search_k</code></li>
+<li>benchmark a small grid of <code>n_trees</code> by <code>search_k</code></li>
+<li>increase <code>search_k</code> first if quality is too low</li>
+<li>rebuild with more trees when higher search budgets alone are not enough</li>
+<li>revisit <code>block_size</code>, <code>load_mode</code>, and <code>prefault</code> only after the main
+quality-versus-latency trade-off is understood</li>
+</ol>
+<h2 id="sec:recap">Recap</h2>
+<p>The most important ideas in <code>bigANNOY</code> tuning are:</p>
+<ul>
+<li>metric choice comes first</li>
+<li><code>n_trees</code> mostly controls build-time quality investment</li>
+<li><code>search_k</code> mostly controls query-time quality investment</li>
+<li><code>block_size</code>, <code>load_mode</code>, and <code>prefault</code> mostly affect execution behavior
+rather than neighbour semantics</li>
+<li>Euclidean tuning is the easiest place to start when you want an exact
+baseline with <code>bigKNN</code></li>
+</ul>
+<p>The next vignette after this one is usually <em>Validation and Sharing Indexes</em>,
+which focuses on sidecar metadata, persisted files, and safe reuse across
+sessions.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Persistent Indexes and Lifecycle</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Persistent Indexes and Lifecycle</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{Persistent Indexes and Lifecycle}
+%\VignetteEncoding{UTF-8}
+-->
+<p><code>bigANNOY</code> v3 adds explicit index lifecycle support around persisted Annoy
+files. That makes it possible to:</p>
+<ul>
+<li>build an index once and reopen it later</li>
+<li>choose whether a reopened index should load eagerly or lazily</li>
+<li>check whether a native handle is currently live</li>
+<li>close loaded handles explicitly in long sessions</li>
+<li>validate the Annoy file against its recorded metadata before reuse</li>
+</ul>
+<p>This vignette focuses on those operational workflows rather than on search
+quality or benchmark tuning.</p>
+<h2 id="sec:why-lifecycle-management-matters">Why Lifecycle Management Matters</h2>
+<p>Annoy indexes are stored on disk. In practice, that means the useful object is
+not just the result of a single build call, but a persisted pair:</p>
+<ul>
+<li>the <code>.ann</code> index file</li>
+<li>the <code>.meta</code> sidecar metadata file</li>
+</ul>
+<p>The <code>bigannoy_index</code> object returned by <code>bigANNOY</code> is a session-level wrapper
+around those files. It remembers the key metadata and can optionally hold a
+live native handle for faster repeated searches within the same R session.</p>
+<h2 id="sec:load-the-packages">Load the Packages</h2>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:build-an-index-in-lazy-mode">Build an Index in Lazy Mode</h2>
+<p>We will create a small reference matrix, write the Annoy index into a temporary
+directory, and keep the returned object in lazy mode so the first search is
+what loads the live handle.</p>
+<pre><code class="language-r">artifact_dir &lt;- file.path(tempdir(), &quot;bigannoy-lifecycle&quot;)
+dir.create(artifact_dir, recursive = TRUE, showWarnings = FALSE)
+
+ref_dense &lt;- matrix(
+  c(
+    0.0, 0.1, 0.2,
+    0.1, 0.0, 0.1,
+    0.2, 0.1, 0.0,
+    1.0, 1.1, 1.2,
+    1.1, 1.0, 1.1,
+    1.2, 1.1, 1.0
+  ),
+  ncol = 3,
+  byrow = TRUE
+)
+
+ref_big &lt;- as.big.matrix(ref_dense)
+index_path &lt;- file.path(artifact_dir, &quot;ref.ann&quot;)
+metadata_path &lt;- paste0(index_path, &quot;.meta&quot;)
+
+index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = index_path,
+  n_trees = 25L,
+  metric = &quot;euclidean&quot;,
+  seed = 123L,
+  load_mode = &quot;lazy&quot;
+)
+
+index
+</code></pre>
+<pre><code>#&gt; &lt;bigannoy_index&gt;
+#&gt;   path: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-lifecycle/ref.ann
+#&gt;   metadata: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-lifecycle/ref.ann.meta
+#&gt;   index_id: annoy-20260327203934-2a8b6582c143
+#&gt;   metric: euclidean
+#&gt;   trees: 25
+#&gt;   items: 6
+#&gt;   dimension: 3
+#&gt;   build_seed: 123
+#&gt;   build_threads: -1
+#&gt;   build_backend: cpp
+#&gt;   load_mode: lazy
+#&gt;   loaded: FALSE
+#&gt;   file_size: 2968
+#&gt;   file_md5: 2a8b6582c143e941abc77e79789e227e
+#&gt;   prefault: FALSE
+</code></pre>
+<p>The returned object points to the persisted files, but the native handle is
+not loaded yet.</p>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">file.exists(index$path)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">file.exists(index$metadata_path)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:inspect-the-sidecar-metadata">Inspect the Sidecar Metadata</h2>
+<p>The sidecar metadata file is meant to support safe reopen and validation
+workflows. It records the metric, dimension, item count, build settings, and a
+small file signature for the persisted Annoy file.</p>
+<pre><code class="language-r">metadata &lt;- read.dcf(index$metadata_path)
+metadata[, c(
+  &quot;index_id&quot;,
+  &quot;metric&quot;,
+  &quot;n_dim&quot;,
+  &quot;n_ref&quot;,
+  &quot;n_trees&quot;,
+  &quot;build_seed&quot;,
+  &quot;build_backend&quot;,
+  &quot;file_size&quot;,
+  &quot;file_md5&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>index_id</th>
+<th>metric</th>
+<th>n_dim</th>
+<th>n_ref</th>
+<th>n_trees</th>
+<th>build_seed</th>
+<th>build_backend</th>
+<th>file_size</th>
+<th>file_md5</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>annoy-20260327203934-2a8b6582c143</td>
+<td>euclidean</td>
+<td>3</td>
+<td>6</td>
+<td>25</td>
+<td>123</td>
+<td>cpp</td>
+<td>2968</td>
+<td>2a8b6582c143e941abc77e79789e227e</td>
+</tr>
+<tr>
+<td>annoy-20260327203934-2a8b6582c143</td>
+<td>euclidean</td>
+<td>3</td>
+<td>6</td>
+<td>25</td>
+<td>123</td>
+<td>cpp</td>
+<td>2968</td>
+<td>2a8b6582c143e941abc77e79789e227e</td>
+</tr>
+<tr>
+<td>annoy-20260327203934-2a8b6582c143</td>
+<td>euclidean</td>
+<td>3</td>
+<td>6</td>
+<td>25</td>
+<td>123</td>
+<td>cpp</td>
+<td>2968</td>
+<td>2a8b6582c143e941abc77e79789e227e</td>
+</tr>
+</tbody>
+</table>
+<p>The important point is not the exact formatting of the metadata file, but that
+the persisted index is now self-describing enough to be reopened and checked in
+later sessions.</p>
+<h2 id="sec:lazy-loading-versus-eager-loading">Lazy Loading Versus Eager Loading</h2>
+<p>There are two lifecycle modes:</p>
+<ul>
+<li><code>&quot;lazy&quot;</code> keeps only metadata in memory until the first search</li>
+<li><code>&quot;eager&quot;</code> loads a native handle immediately when the index object is created
+or reopened</li>
+</ul>
+<p>The index we just built is lazy.</p>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<p>The first search loads the handle automatically.</p>
+<pre><code class="language-r">first_result &lt;- annoy_search_bigmatrix(index, k = 2L, search_k = 100L)
+
+annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">first_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">2</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(first_result$distance, 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.283</td>
+</tr>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.173</td>
+</tr>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.283</td>
+</tr>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.283</td>
+</tr>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.173</td>
+</tr>
+<tr>
+<td align="right">0.173</td>
+<td align="right">0.283</td>
+</tr>
+</tbody>
+</table>
+<p>Once the handle is loaded, repeated searches in the same session can reuse it.</p>
+<pre><code class="language-r">second_result &lt;- annoy_search_bigmatrix(index, k = 2L, search_k = 100L)
+
+identical(first_result$index, second_result$index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">all.equal(first_result$distance, second_result$distance)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:validate-without-loading">Validate Without Loading</h2>
+<p>Validation and loading are related, but they are not the same thing. Sometimes
+you want to confirm that the metadata and file signature still look right
+without paying the cost of loading the native handle yet.</p>
+<pre><code class="language-r">annoy_close_index(index)
+annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">validation_no_load &lt;- annoy_validate_index(
+  index,
+  strict = TRUE,
+  load = FALSE
+)
+
+validation_no_load$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">validation_no_load$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<p>Because <code>load = FALSE</code>, the validation report checks the recorded metadata
+against the current file without changing the loaded state of the object.</p>
+<h2 id="sec:validate-and-load-explicitly">Validate and Load Explicitly</h2>
+<p>If you do want validation to also confirm that the Annoy index can be opened
+successfully, set <code>load = TRUE</code>.</p>
+<pre><code class="language-r">validation_with_load &lt;- annoy_validate_index(
+  index,
+  strict = TRUE,
+  load = TRUE
+)
+
+validation_with_load$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">tail(validation_with_load$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)], 2L)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>load</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>This is a useful pattern before long-running queries or before handing a
+reopened index to downstream analysis code.</p>
+<h2 id="sec:close-a-loaded-handle-explicitly">Close a Loaded Handle Explicitly</h2>
+<p>Explicit close support is helpful in long R sessions, in tests, and in code
+that wants deterministic control over when handles are released.</p>
+<pre><code class="language-r">annoy_close_index(index)
+annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<p>The persisted <code>.ann</code> file is still there, so the next search can load it
+again.</p>
+<pre><code class="language-r">reload_result &lt;- annoy_search_bigmatrix(index, k = 2L, search_k = 100L)
+
+annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">reload_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">2</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:reopen-the-same-index-in-a-new-object">Reopen the Same Index in a New Object</h2>
+<p>The more important persistence workflow is reopening the same files into a new
+<code>bigannoy_index</code> object. This is what a later R session would typically do.</p>
+<p><code>annoy_open_index()</code> and <code>annoy_load_bigmatrix()</code> both support this pattern.
+The main distinction is semantic: <code>annoy_load_bigmatrix()</code> is a friendlier name
+when you are thinking in terms of <code>bigmemory</code> workflows, while
+<code>annoy_open_index()</code> makes the persisted-index lifecycle more explicit.</p>
+<pre><code class="language-r">reopened_lazy &lt;- annoy_open_index(
+  path = index$path,
+  load_mode = &quot;lazy&quot;
+)
+
+reopened_eager &lt;- annoy_load_bigmatrix(
+  path = index$path,
+  load_mode = &quot;eager&quot;
+)
+
+annoy_is_loaded(reopened_lazy)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">annoy_is_loaded(reopened_eager)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>The eager reopen path loads immediately. The lazy reopen path waits until first
+use.</p>
+<pre><code class="language-r">reopened_result &lt;- annoy_search_bigmatrix(
+  reopened_lazy,
+  k = 2L,
+  search_k = 100L
+)
+
+annoy_is_loaded(reopened_lazy)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">reopened_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">2</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:lifecycle-state-lives-in-the-session-object">Lifecycle State Lives in the Session Object</h2>
+<p>The persisted files are shared, but loaded-state tracking is per-object and
+per-session. Closing one in-memory object does not invalidate another object
+that already opened the same index.</p>
+<pre><code class="language-r">annoy_close_index(reopened_lazy)
+c(
+  original = annoy_is_loaded(index),
+  reopened_lazy = annoy_is_loaded(reopened_lazy),
+  reopened_eager = annoy_is_loaded(reopened_eager)
+)
+</code></pre>
+<pre><code>#&gt;       original  reopened_lazy reopened_eager 
+#&gt;           TRUE          FALSE           TRUE 
+</code></pre>
+<p>This is a useful mental model:</p>
+<ul>
+<li>the <code>.ann</code> file is the durable asset</li>
+<li>the <code>bigannoy_index</code> object is the session-level controller</li>
+<li>the loaded handle is cached inside that controller only for the current
+session</li>
+</ul>
+<h2 id="sec:what-happens-if-validation-fails">What Happens If Validation Fails?</h2>
+<p>In normal workflows, <code>annoy_validate_index(..., strict = TRUE)</code> is the safest
+default because it stops immediately when critical checks fail. If you want a
+diagnostic report instead of an error, use <code>strict = FALSE</code>.</p>
+<pre><code class="language-r">report &lt;- annoy_validate_index(
+  reopened_eager,
+  strict = FALSE,
+  load = FALSE
+)
+
+report$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">report$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+</tbody>
+</table>
+<p>That pattern is especially helpful when you are writing higher-level code that
+wants to display a validation report before deciding whether to rebuild or
+reload an index.</p>
+<h2 id="sec:recommended-workflow">Recommended Workflow</h2>
+<p>For most projects, a sensible lifecycle pattern looks like this:</p>
+<ol>
+<li>build the index once with <code>annoy_build_bigmatrix()</code></li>
+<li>keep the <code>.ann</code> file and the <code>.meta</code> file together</li>
+<li>reopen with <code>annoy_open_index()</code> or <code>annoy_load_bigmatrix()</code> in later
+sessions</li>
+<li>run <code>annoy_validate_index()</code> before important downstream work</li>
+<li>use lazy loading for lighter startup or eager loading for repeated search
+sessions</li>
+<li>call <code>annoy_close_index()</code> when you want explicit control over loaded
+handles</li>
+</ol>
+<h2 id="sec:recap">Recap</h2>
+<p><code>bigANNOY</code> v3 turns persisted Annoy files into a more explicit lifecycle:</p>
+<ul>
+<li>build once, reopen later</li>
+<li>choose eager or lazy loading</li>
+<li>test loaded state with <code>annoy_is_loaded()</code></li>
+<li>close handles with <code>annoy_close_index()</code></li>
+<li>validate persisted files with <code>annoy_validate_index()</code></li>
+</ul>
+<p>The next vignette to read after this one is usually <em>File-Backed bigmemory
+Workflows</em>, which focuses on descriptor files, file-backed matrices, and
+streamed output destinations.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

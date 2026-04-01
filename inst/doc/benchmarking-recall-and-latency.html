@@ -1,0 +1,1053 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Benchmarking Recall and Latency</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Benchmarking Recall and Latency</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{Benchmarking Recall and Latency}
+%\VignetteEncoding{UTF-8}
+-->
+<p><code>bigANNOY</code> includes exported benchmark helpers so you can measure three related
+things with the same interface:</p>
+<ul>
+<li>index build time</li>
+<li>search time</li>
+<li>optional Euclidean recall against an exact <code>bigKNN</code> baseline</li>
+<li>comparison against direct <code>RcppAnnoy</code></li>
+<li>scaling with data volume and generated index size</li>
+</ul>
+<p>This vignette shows how to use those helpers for both quick one-off runs and
+small parameter sweeps.</p>
+<h2 id="sec:what-the-benchmark-helpers-do">What the Benchmark Helpers Do</h2>
+<p>The package currently exports four benchmark functions:</p>
+<ul>
+<li><code>benchmark_annoy_bigmatrix()</code> for one build-and-search configuration</li>
+<li><code>benchmark_annoy_recall_suite()</code> for a grid of <code>n_trees</code> and <code>search_k</code>
+settings on the same dataset</li>
+<li><code>benchmark_annoy_vs_rcppannoy()</code> for a direct comparison between the
+package’s <code>bigmemory</code> workflow and a dense <code>RcppAnnoy</code> baseline</li>
+<li><code>benchmark_annoy_volume_suite()</code> for scaling studies across larger synthetic
+data sizes</li>
+</ul>
+<p>These helpers can work with:</p>
+<ul>
+<li>synthetic data generated on the fly</li>
+<li>user-supplied dense matrices</li>
+<li><code>big.matrix</code> inputs, descriptors, descriptor paths, and external pointers</li>
+</ul>
+<p>They can also write summaries to CSV so results can be saved outside the
+current R session, and the comparison helpers add byte-oriented fields for the
+reference data, query data, Annoy index file, and total persisted artifacts.</p>
+<h2 id="sec:load-the-package">Load the Package</h2>
+<pre><code class="language-r">library(bigANNOY)
+</code></pre>
+<h2 id="sec:create-a-benchmark-workspace">Create a Benchmark Workspace</h2>
+<p>We will write any temporary benchmark files into a dedicated directory so the
+workflow is easy to inspect.</p>
+<pre><code class="language-r">bench_dir &lt;- tempfile(&quot;bigannoy-benchmark-&quot;)
+dir.create(bench_dir, recursive = TRUE, showWarnings = FALSE)
+bench_dir
+</code></pre>
+<pre><code>#&gt; [1] &quot;/var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-benchmark-b1f6e2ddb03&quot;
+</code></pre>
+<h2 id="sec:a-single-synthetic-benchmark-run">A Single Synthetic Benchmark Run</h2>
+<p>The simplest benchmark call uses synthetic data. This is useful when you want
+a quick sense of how build and search times respond to <code>n_trees</code>, <code>search_k</code>,
+and the problem dimensions.</p>
+<pre><code class="language-r">single_csv &lt;- file.path(bench_dir, &quot;single.csv&quot;)
+
+single &lt;- benchmark_annoy_bigmatrix(
+  n_ref = 200L,
+  n_query = 20L,
+  n_dim = 6L,
+  k = 3L,
+  n_trees = 10L,
+  search_k = 50L,
+  exact = FALSE,
+  path_dir = bench_dir,
+  output_path = single_csv,
+  load_mode = &quot;eager&quot;
+)
+
+single$summary
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>backend</th>
+<th>filebacked</th>
+<th>self_search</th>
+<th>load_mode</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">k</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_threads</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th align="right">exact_elapsed</th>
+<th align="right">recall_at_k</th>
+<th>index_id</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.228</td>
+<td align="right">0.001</td>
+<td align="right"></td>
+<td align="right"></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+</tbody>
+</table>
+<p>The returned object contains more than just the summary row.</p>
+<pre><code class="language-r">names(single)
+</code></pre>
+<pre><code>#&gt; [1] &quot;summary&quot;         &quot;params&quot;          &quot;index_path&quot;      &quot;metadata_path&quot;  
+#&gt; [5] &quot;exact_available&quot; &quot;validation&quot;     
+</code></pre>
+<pre><code class="language-r">single$params
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>backend</th>
+<th>filebacked</th>
+<th>self_search</th>
+<th>load_mode</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">k</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_threads</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">single$exact_available
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<p>Because <code>exact = FALSE</code>, the benchmark skips the exact <code>bigKNN</code> comparison and
+focuses only on the approximate Annoy path.</p>
+<h2 id="sec:validation-is-part-of-the-benchmark-workflow">Validation Is Part of the Benchmark Workflow</h2>
+<p>The benchmark helpers also validate the built Annoy index before measuring the
+search step. That helps ensure the timing result corresponds to a usable,
+reopenable index rather than a partially successful build.</p>
+<pre><code class="language-r">single$validation$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">single$validation$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>load</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+</tbody>
+</table>
+<p>The same summary is also written to CSV when <code>output_path</code> is supplied.</p>
+<pre><code class="language-r">read.csv(single_csv, stringsAsFactors = FALSE)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>backend</th>
+<th>filebacked</th>
+<th>self_search</th>
+<th>load_mode</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">k</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_threads</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th>exact_elapsed</th>
+<th>recall_at_k</th>
+<th>index_id</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.228</td>
+<td align="right">0.001</td>
+<td></td>
+<td></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:external-query-versus-self-search-benchmarks">External-Query Versus Self-Search Benchmarks</h2>
+<p>One subtle but important detail is how synthetic data generation works:</p>
+<ul>
+<li>if <code>x = NULL</code> and <code>query</code> is omitted, the benchmark generates a separate
+synthetic query matrix</li>
+<li>if <code>x = NULL</code> and <code>query = NULL</code> is supplied explicitly, the benchmark runs
+self-search on the reference matrix</li>
+</ul>
+<p>That difference is reflected in the <code>self_search</code> and <code>n_query</code> fields.</p>
+<pre><code class="language-r">external_run &lt;- benchmark_annoy_bigmatrix(
+  n_ref = 120L,
+  n_query = 12L,
+  n_dim = 5L,
+  k = 3L,
+  n_trees = 8L,
+  exact = FALSE,
+  path_dir = bench_dir
+)
+
+self_run &lt;- benchmark_annoy_bigmatrix(
+  n_ref = 120L,
+  query = NULL,
+  n_dim = 5L,
+  k = 3L,
+  n_trees = 8L,
+  exact = FALSE,
+  path_dir = bench_dir
+)
+
+shape_cols &lt;- c(&quot;self_search&quot;, &quot;n_ref&quot;, &quot;n_query&quot;, &quot;k&quot;)
+
+rbind(
+  external = external_run[[&quot;summary&quot;]][, shape_cols],
+  self = self_run[[&quot;summary&quot;]][, shape_cols]
+)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>self_search</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">k</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>external</td>
+<td>FALSE</td>
+<td align="right">120</td>
+<td align="right">12</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td>self</td>
+<td>TRUE</td>
+<td align="right">120</td>
+<td align="right">120</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<p>That distinction matters when you are benchmarking workflows that mirror either
+training-set neighbour search or truly external query traffic.</p>
+<h2 id="sec:benchmark-a-recall-suite-across-parameter-grids">Benchmark a Recall Suite Across Parameter Grids</h2>
+<p>For tuning work, a single benchmark point is usually not enough. The suite
+helper runs a grid of <code>n_trees</code> and <code>search_k</code> values on the same dataset so
+you can compare trade-offs more systematically.</p>
+<pre><code class="language-r">suite_csv &lt;- file.path(bench_dir, &quot;suite.csv&quot;)
+
+suite &lt;- benchmark_annoy_recall_suite(
+  n_ref = 200L,
+  n_query = 20L,
+  n_dim = 6L,
+  k = 3L,
+  n_trees = c(5L, 10L),
+  search_k = c(-1L, 50L),
+  exact = FALSE,
+  path_dir = bench_dir,
+  output_path = suite_csv,
+  load_mode = &quot;eager&quot;
+)
+
+suite$summary
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>backend</th>
+<th>filebacked</th>
+<th>self_search</th>
+<th>load_mode</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">k</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_threads</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th align="right">exact_elapsed</th>
+<th align="right">recall_at_k</th>
+<th>index_id</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">5</td>
+<td align="right">-1</td>
+<td align="right">-1</td>
+<td align="right">0.006</td>
+<td align="right">0.000</td>
+<td align="right"></td>
+<td align="right"></td>
+<td>annoy-20260327203932-8ca097928d75</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">5</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.006</td>
+<td align="right">0.001</td>
+<td align="right"></td>
+<td align="right"></td>
+<td>annoy-20260327203932-8ca097928d75</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">-1</td>
+<td align="right">-1</td>
+<td align="right">0.008</td>
+<td align="right">0.001</td>
+<td align="right"></td>
+<td align="right"></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.008</td>
+<td align="right">0.000</td>
+<td align="right"></td>
+<td align="right"></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+</tbody>
+</table>
+<p>Each row corresponds to one <code>(n_trees, search_k)</code> configuration on the same
+underlying benchmark dataset.</p>
+<p>The saved CSV contains the same summary table.</p>
+<pre><code class="language-r">read.csv(suite_csv, stringsAsFactors = FALSE)
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metric</th>
+<th>backend</th>
+<th>filebacked</th>
+<th>self_search</th>
+<th>load_mode</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">k</th>
+<th align="right">n_trees</th>
+<th align="right">search_k</th>
+<th align="right">build_threads</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th>exact_elapsed</th>
+<th>recall_at_k</th>
+<th>index_id</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">5</td>
+<td align="right">-1</td>
+<td align="right">-1</td>
+<td align="right">0.006</td>
+<td align="right">0.000</td>
+<td></td>
+<td></td>
+<td>annoy-20260327203932-8ca097928d75</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">5</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.006</td>
+<td align="right">0.001</td>
+<td></td>
+<td></td>
+<td>annoy-20260327203932-8ca097928d75</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">-1</td>
+<td align="right">-1</td>
+<td align="right">0.008</td>
+<td align="right">0.001</td>
+<td></td>
+<td></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+<tr>
+<td>euclidean</td>
+<td>cpp</td>
+<td>FALSE</td>
+<td>FALSE</td>
+<td>eager</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">3</td>
+<td align="right">10</td>
+<td align="right">50</td>
+<td align="right">-1</td>
+<td align="right">0.008</td>
+<td align="right">0.000</td>
+<td></td>
+<td></td>
+<td>annoy-20260327203932-1c5bd3cc4ee2</td>
+</tr>
+</tbody>
+</table>
+<h2 id="sec:optional-exact-recall-against-bigknn">Optional Exact Recall Against bigKNN</h2>
+<p>For Euclidean workloads, the benchmark helpers can optionally compare Annoy
+results against the exact <code>bigKNN</code> baseline and report:</p>
+<ul>
+<li><code>exact_elapsed</code></li>
+<li><code>recall_at_k</code></li>
+</ul>
+<p>That comparison is only available when the runtime package <code>bigKNN</code> is
+installed.</p>
+<pre><code class="language-r">if (length(find.package(&quot;bigKNN&quot;, quiet = TRUE)) &gt; 0L) {
+  exact_run &lt;- benchmark_annoy_bigmatrix(
+    n_ref = 150L,
+    n_query = 15L,
+    n_dim = 5L,
+    k = 3L,
+    n_trees = 10L,
+    search_k = 50L,
+    metric = &quot;euclidean&quot;,
+    exact = TRUE,
+    path_dir = bench_dir
+  )
+
+  exact_run$exact_available
+  exact_run$summary[, c(&quot;build_elapsed&quot;, &quot;search_elapsed&quot;, &quot;exact_elapsed&quot;, &quot;recall_at_k&quot;)]
+} else {
+  &quot;Exact baseline example skipped because bigKNN is not installed.&quot;
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+<th align="right">exact_elapsed</th>
+<th align="right">recall_at_k</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="right">0.007</td>
+<td align="right">0</td>
+<td align="right">0.003</td>
+<td align="right">0.956</td>
+</tr>
+</tbody>
+</table>
+<p>This is the most direct way to answer the practical question, “How much search
+speed am I buying, and what recall do I lose in return?”</p>
+<h2 id="sec:benchmark-user-supplied-data">Benchmark User-Supplied Data</h2>
+<p>Synthetic data is convenient, but real benchmarking usually needs real data.
+Both benchmark helpers can accept user-supplied reference and query inputs.</p>
+<pre><code class="language-r">ref &lt;- matrix(rnorm(80 * 4), nrow = 80, ncol = 4)
+query &lt;- matrix(rnorm(12 * 4), nrow = 12, ncol = 4)
+
+user_run &lt;- benchmark_annoy_bigmatrix(
+  x = ref,
+  query = query,
+  k = 3L,
+  n_trees = 12L,
+  search_k = 40L,
+  exact = FALSE,
+  filebacked = TRUE,
+  path_dir = bench_dir,
+  load_mode = &quot;eager&quot;
+)
+
+user_run$summary[, c(
+  &quot;filebacked&quot;,
+  &quot;self_search&quot;,
+  &quot;n_ref&quot;,
+  &quot;n_query&quot;,
+  &quot;n_dim&quot;,
+  &quot;build_elapsed&quot;,
+  &quot;search_elapsed&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>filebacked</th>
+<th>self_search</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>TRUE</td>
+<td>FALSE</td>
+<td align="right">80</td>
+<td align="right">12</td>
+<td align="right">4</td>
+<td align="right">0.006</td>
+<td align="right">0</td>
+</tr>
+</tbody>
+</table>
+<p>When <code>filebacked = TRUE</code>, dense reference inputs are first converted into a
+file-backed <code>big.matrix</code> before the Annoy build starts. That can be useful
+when you want the benchmark workflow to resemble the package’s real persisted
+data path more closely.</p>
+<h2 id="sec:compare-bigannoy-with-direct-rcppannoy">Compare bigANNOY with Direct RcppAnnoy</h2>
+<p>When you want to understand the cost of the <code>bigmemory</code>-oriented wrapper
+itself, the most useful benchmark is not an exact Euclidean baseline. It is a
+direct comparison with plain <code>RcppAnnoy</code>, using the same synthetic dataset, the
+same metric, the same <code>n_trees</code>, and the same <code>search_k</code>.</p>
+<p>That is what <code>benchmark_annoy_vs_rcppannoy()</code> provides.</p>
+<pre><code class="language-r">compare_csv &lt;- file.path(bench_dir, &quot;compare.csv&quot;)
+
+compare_run &lt;- benchmark_annoy_vs_rcppannoy(
+  n_ref = 200L,
+  n_query = 20L,
+  n_dim = 6L,
+  k = 3L,
+  n_trees = 10L,
+  search_k = 50L,
+  exact = FALSE,
+  path_dir = bench_dir,
+  output_path = compare_csv,
+  load_mode = &quot;eager&quot;
+)
+
+compare_run$summary[, c(
+  &quot;implementation&quot;,
+  &quot;reference_storage&quot;,
+  &quot;n_ref&quot;,
+  &quot;n_query&quot;,
+  &quot;n_dim&quot;,
+  &quot;total_data_bytes&quot;,
+  &quot;index_bytes&quot;,
+  &quot;build_elapsed&quot;,
+  &quot;search_elapsed&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>implementation</th>
+<th>reference_storage</th>
+<th align="right">n_ref</th>
+<th align="right">n_query</th>
+<th align="right">n_dim</th>
+<th align="right">total_data_bytes</th>
+<th align="right">index_bytes</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>bigANNOY</td>
+<td>bigmatrix</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">10560</td>
+<td align="right">35840</td>
+<td align="right">0.007</td>
+<td align="right">0.000</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td>dense_matrix</td>
+<td align="right">200</td>
+<td align="right">20</td>
+<td align="right">6</td>
+<td align="right">10560</td>
+<td align="right">35840</td>
+<td align="right">0.004</td>
+<td align="right">0.001</td>
+</tr>
+</tbody>
+</table>
+<p>This benchmark is useful for a different question from the earlier exact
+baseline:</p>
+<ul>
+<li><code>benchmark_annoy_bigmatrix()</code> asks how approximate Annoy behaves on a given
+dataset and, optionally, how much recall it loses against exact <code>bigKNN</code></li>
+<li><code>benchmark_annoy_vs_rcppannoy()</code> asks how much overhead or benefit comes from
+the package’s <code>bigmemory</code> and persistence workflow relative to direct
+<code>RcppAnnoy</code></li>
+</ul>
+<p>The output also includes data-volume fields:</p>
+<ul>
+<li><code>ref_bytes</code>: estimated bytes in the reference matrix</li>
+<li><code>query_bytes</code>: estimated bytes in the query matrix</li>
+<li><code>total_data_bytes</code>: reference plus effective query volume</li>
+<li><code>index_bytes</code>: bytes in the saved Annoy index</li>
+<li><code>metadata_bytes</code>: bytes in the sidecar metadata file</li>
+<li><code>artifact_bytes</code>: persisted Annoy artifacts written by the workflow</li>
+</ul>
+<p>The generated CSV contains the same comparison table.</p>
+<pre><code class="language-r">read.csv(compare_csv, stringsAsFactors = FALSE)[, c(
+  &quot;implementation&quot;,
+  &quot;ref_bytes&quot;,
+  &quot;query_bytes&quot;,
+  &quot;index_bytes&quot;,
+  &quot;metadata_bytes&quot;,
+  &quot;artifact_bytes&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>implementation</th>
+<th align="right">ref_bytes</th>
+<th align="right">query_bytes</th>
+<th align="right">index_bytes</th>
+<th align="right">metadata_bytes</th>
+<th align="right">artifact_bytes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>bigANNOY</td>
+<td align="right">9600</td>
+<td align="right">960</td>
+<td align="right">35840</td>
+<td align="right">1188</td>
+<td align="right">37028</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td align="right">9600</td>
+<td align="right">960</td>
+<td align="right">35840</td>
+<td align="right">0</td>
+<td align="right">35840</td>
+</tr>
+</tbody>
+</table>
+<p>In practice, the comparison table helps answer two operational questions:</p>
+<ul>
+<li>Is <code>bigANNOY</code> close enough to plain <code>RcppAnnoy</code> on build and search speed for
+this workload?</li>
+<li>How large is the persisted Annoy index relative to the input data volume?</li>
+</ul>
+<h2 id="sec:benchmark-scaling-by-data-volume">Benchmark Scaling by Data Volume</h2>
+<p>A single comparison point is useful, but it does not tell you whether the
+wrapper overhead stays modest as the problem gets larger. The volume suite runs
+the same <code>bigANNOY</code> versus <code>RcppAnnoy</code> comparison across a grid of synthetic
+data sizes.</p>
+<pre><code class="language-r">volume_csv &lt;- file.path(bench_dir, &quot;volume.csv&quot;)
+
+volume_run &lt;- benchmark_annoy_volume_suite(
+  n_ref = c(200L, 500L),
+  n_query = 20L,
+  n_dim = c(6L, 12L),
+  k = 3L,
+  n_trees = 10L,
+  search_k = 50L,
+  exact = FALSE,
+  path_dir = bench_dir,
+  output_path = volume_csv,
+  load_mode = &quot;eager&quot;
+)
+
+volume_run$summary[, c(
+  &quot;implementation&quot;,
+  &quot;n_ref&quot;,
+  &quot;n_dim&quot;,
+  &quot;total_data_bytes&quot;,
+  &quot;index_bytes&quot;,
+  &quot;build_elapsed&quot;,
+  &quot;search_elapsed&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>implementation</th>
+<th align="right">n_ref</th>
+<th align="right">n_dim</th>
+<th align="right">total_data_bytes</th>
+<th align="right">index_bytes</th>
+<th align="right">build_elapsed</th>
+<th align="right">search_elapsed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>bigANNOY</td>
+<td align="right">200</td>
+<td align="right">6</td>
+<td align="right">10560</td>
+<td align="right">35840</td>
+<td align="right">0.007</td>
+<td align="right">0.001</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td align="right">200</td>
+<td align="right">6</td>
+<td align="right">10560</td>
+<td align="right">35840</td>
+<td align="right">0.004</td>
+<td align="right">0.000</td>
+</tr>
+<tr>
+<td>bigANNOY</td>
+<td align="right">200</td>
+<td align="right">12</td>
+<td align="right">21120</td>
+<td align="right">36864</td>
+<td align="right">0.007</td>
+<td align="right">0.000</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td align="right">200</td>
+<td align="right">12</td>
+<td align="right">21120</td>
+<td align="right">36864</td>
+<td align="right">0.003</td>
+<td align="right">0.001</td>
+</tr>
+<tr>
+<td>bigANNOY</td>
+<td align="right">500</td>
+<td align="right">6</td>
+<td align="right">24960</td>
+<td align="right">89440</td>
+<td align="right">0.011</td>
+<td align="right">0.000</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td align="right">500</td>
+<td align="right">6</td>
+<td align="right">24960</td>
+<td align="right">89440</td>
+<td align="right">0.009</td>
+<td align="right">0.001</td>
+</tr>
+<tr>
+<td>bigANNOY</td>
+<td align="right">500</td>
+<td align="right">12</td>
+<td align="right">49920</td>
+<td align="right">99072</td>
+<td align="right">0.010</td>
+<td align="right">0.001</td>
+</tr>
+<tr>
+<td>RcppAnnoy</td>
+<td align="right">500</td>
+<td align="right">12</td>
+<td align="right">49920</td>
+<td align="right">99072</td>
+<td align="right">0.008</td>
+<td align="right">0.000</td>
+</tr>
+</tbody>
+</table>
+<p>This kind of table is especially useful when you want to prepare a more formal
+benchmark note for a package release or for internal performance regression
+tracking:</p>
+<ul>
+<li>it shows how build time changes as reference size grows</li>
+<li>it shows how query time changes as dimension grows</li>
+<li>it shows whether index size scales roughly as expected with data volume</li>
+<li>it makes the <code>bigANNOY</code> versus direct <code>RcppAnnoy</code> gap visible across more
+than one benchmark point</li>
+</ul>
+<h2 id="sec:interpreting-the-main-summary-columns">Interpreting the Main Summary Columns</h2>
+<p>The most useful summary fields are:</p>
+<ul>
+<li><code>build_elapsed</code>: time spent creating the Annoy index</li>
+<li><code>search_elapsed</code>: time spent running the search step</li>
+<li><code>exact_elapsed</code>: time spent on the exact Euclidean baseline, when available</li>
+<li><code>recall_at_k</code>: average overlap with the exact top-<code>k</code> neighbours</li>
+<li><code>implementation</code>: whether the row came from <code>bigANNOY</code> or direct <code>RcppAnnoy</code></li>
+<li><code>n_trees</code>: index quality/size control at build time</li>
+<li><code>search_k</code>: query effort control at search time</li>
+<li><code>self_search</code>: whether the benchmark searched the reference rows against
+themselves</li>
+<li><code>filebacked</code>: whether dense reference data was converted into a file-backed
+<code>big.matrix</code></li>
+<li><code>ref_bytes</code>, <code>query_bytes</code>, and <code>index_bytes</code>: the rough data and artifact
+volume associated with the benchmark</li>
+</ul>
+<p>In practice:</p>
+<ul>
+<li>raise <code>search_k</code> first when recall is too low</li>
+<li>increase <code>n_trees</code> when higher search budgets alone are not enough</li>
+<li>compare <code>search_elapsed</code> and <code>recall_at_k</code> together instead of optimizing
+either one in isolation</li>
+<li>use <code>benchmark_annoy_vs_rcppannoy()</code> when you want to reason about package
+overhead rather than approximate-versus-exact quality</li>
+<li>use <code>benchmark_annoy_volume_suite()</code> when you need a more formal scaling
+table for release notes or internal reports</li>
+</ul>
+<h2 id="sec:installed-benchmark-runner">Installed Benchmark Runner</h2>
+<p>The package also installs a command-line benchmark script. That is convenient
+when you want to run a benchmark outside an interactive R session or save CSV
+output from shell scripts.</p>
+<p>The installed path is:</p>
+<pre><code class="language-r">system.file(&quot;benchmarks&quot;, &quot;benchmark_annoy.R&quot;, package = &quot;bigANNOY&quot;)
+</code></pre>
+<pre><code>#&gt; [1] &quot;/private/var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T/RtmpZQIr85/Rinstb1a52c9fdab4/bigANNOY/benchmarks/benchmark_annoy.R&quot;
+</code></pre>
+<p>Example single-run command:</p>
+<pre><code class="language-r">Rscript &quot;$(R -q -e 'cat(system.file(\&quot;benchmarks\&quot;, \&quot;benchmark_annoy.R\&quot;, package = \&quot;bigANNOY\&quot;))')&quot; \
+  --mode=single \
+  --n_ref=5000 \
+  --n_query=500 \
+  --n_dim=50 \
+  --k=20 \
+  --n_trees=100 \
+  --search_k=5000 \
+  --load_mode=eager
+</code></pre>
+<p>Example suite command:</p>
+<pre><code class="language-r">Rscript &quot;$(R -q -e 'cat(system.file(\&quot;benchmarks\&quot;, \&quot;benchmark_annoy.R\&quot;, package = \&quot;bigANNOY\&quot;))')&quot; \
+  --mode=suite \
+  --n_ref=5000 \
+  --n_query=500 \
+  --n_dim=50 \
+  --k=20 \
+  --suite_trees=10,50,100 \
+  --suite_search_k=-1,2000,10000 \
+  --output_path=/tmp/bigannoy_suite.csv
+</code></pre>
+<p>Example direct-comparison command:</p>
+<pre><code class="language-r">Rscript &quot;$(R -q -e 'cat(system.file(\&quot;benchmarks\&quot;, \&quot;benchmark_annoy.R\&quot;, package = \&quot;bigANNOY\&quot;))')&quot; \
+  --mode=compare \
+  --n_ref=5000 \
+  --n_query=500 \
+  --n_dim=50 \
+  --k=20 \
+  --n_trees=100 \
+  --search_k=5000 \
+  --load_mode=eager
+</code></pre>
+<p>Example volume-suite command:</p>
+<pre><code class="language-r">Rscript &quot;$(R -q -e 'cat(system.file(\&quot;benchmarks\&quot;, \&quot;benchmark_annoy.R\&quot;, package = \&quot;bigANNOY\&quot;))')&quot; \
+  --mode=volume \
+  --suite_n_ref=2000,5000,10000 \
+  --suite_n_query=200 \
+  --suite_n_dim=20,50 \
+  --k=10 \
+  --n_trees=50 \
+  --search_k=1000 \
+  --output_path=/tmp/bigannoy_volume.csv
+</code></pre>
+<h2 id="sec:recommended-workflow">Recommended Workflow</h2>
+<p>A practical tuning workflow usually looks like this:</p>
+<ol>
+<li>start with a small single benchmark to confirm dimensions and plumbing</li>
+<li>switch to a suite over a small <code>n_trees</code> by <code>search_k</code> grid</li>
+<li>enable exact Euclidean benchmarking when <code>bigKNN</code> is available</li>
+<li>compare recall and latency together</li>
+<li>repeat the same workflow on user-supplied data before drawing conclusions</li>
+</ol>
+<h2 id="sec:recap">Recap</h2>
+<p><code>bigANNOY</code>’s benchmark helpers are designed to make performance work part of
+the normal package workflow, not a separate ad hoc script:</p>
+<ul>
+<li><code>benchmark_annoy_bigmatrix()</code> for one configuration</li>
+<li><code>benchmark_annoy_recall_suite()</code> for parameter sweeps</li>
+<li><code>benchmark_annoy_vs_rcppannoy()</code> for direct implementation comparison</li>
+<li><code>benchmark_annoy_volume_suite()</code> for speed and size scaling studies</li>
+<li>optional exact recall against <code>bigKNN</code></li>
+<li>CSV output for saved summaries</li>
+<li>support for both synthetic and user-supplied data</li>
+</ul>
+<p>The next vignette to read after this one is usually <em>Metrics and Tuning</em>,
+which goes deeper on how to choose metrics and search/build controls.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

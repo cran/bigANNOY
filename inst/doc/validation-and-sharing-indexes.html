@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Validation and Sharing Indexes</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Validation and Sharing Indexes</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{Validation and Sharing Indexes}
+%\VignetteEncoding{UTF-8}
+-->
+<p>Persisted indexes are most useful when they can be reopened safely later or
+shared with collaborators without guessing how they were created.</p>
+<p><code>bigANNOY</code> v3 addresses that problem with two ideas:</p>
+<ul>
+<li>each Annoy index has a sidecar metadata file</li>
+<li>persisted indexes can be checked with <code>annoy_validate_index()</code> before use</li>
+</ul>
+<p>This vignette focuses on those operational safeguards.</p>
+<h2 id="sec:load-the-packages">Load the Packages</h2>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:create-a-small-persisted-example">Create a Small Persisted Example</h2>
+<p>We will build a small Euclidean Annoy index and keep all of its files inside a
+temporary working directory.</p>
+<pre><code class="language-r">share_dir &lt;- tempfile(&quot;bigannoy-share-&quot;)
+dir.create(share_dir, recursive = TRUE, showWarnings = FALSE)
+
+ref_dense &lt;- matrix(
+  c(
+    0.0, 0.0,
+    1.0, 0.0,
+    0.0, 1.0,
+    1.0, 1.0
+  ),
+  ncol = 2,
+  byrow = TRUE
+)
+
+ref_big &lt;- as.big.matrix(ref_dense)
+index_path &lt;- file.path(share_dir, &quot;ref.ann&quot;)
+
+index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = index_path,
+  n_trees = 20L,
+  metric = &quot;euclidean&quot;,
+  seed = 77L,
+  load_mode = &quot;lazy&quot;
+)
+
+index
+</code></pre>
+<pre><code>#&gt; &lt;bigannoy_index&gt;
+#&gt;   path: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-share-b1f63b58f54f/ref.ann
+#&gt;   metadata: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-share-b1f63b58f54f/ref.ann.meta
+#&gt;   index_id: annoy-20260327203934-c5f081efa033
+#&gt;   metric: euclidean
+#&gt;   trees: 20
+#&gt;   items: 4
+#&gt;   dimension: 2
+#&gt;   build_seed: 77
+#&gt;   build_threads: -1
+#&gt;   build_backend: cpp
+#&gt;   load_mode: lazy
+#&gt;   loaded: FALSE
+#&gt;   file_size: 1056
+#&gt;   file_md5: c5f081efa03365a2af6692ec9950b0f9
+#&gt;   prefault: FALSE
+</code></pre>
+<p>At this point the key persisted assets are:</p>
+<ul>
+<li>the Annoy index file at <code>index$path</code></li>
+<li>the sidecar metadata file at <code>index$metadata_path</code></li>
+</ul>
+<h2 id="sec:what-the-metadata-records">What the Metadata Records</h2>
+<p>The metadata file is a small DCF document that records enough information to
+make later reopen and validation steps safer.</p>
+<pre><code class="language-r">metadata &lt;- read.dcf(index$metadata_path)
+metadata[, c(
+  &quot;metadata_version&quot;,
+  &quot;package_version&quot;,
+  &quot;annoy_version&quot;,
+  &quot;index_id&quot;,
+  &quot;metric&quot;,
+  &quot;n_dim&quot;,
+  &quot;n_ref&quot;,
+  &quot;n_trees&quot;,
+  &quot;build_seed&quot;,
+  &quot;build_threads&quot;,
+  &quot;build_backend&quot;,
+  &quot;file_size&quot;,
+  &quot;file_mtime&quot;,
+  &quot;file_md5&quot;,
+  &quot;load_mode&quot;,
+  &quot;index_file&quot;
+)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>metadata_version</th>
+<th>package_version</th>
+<th>annoy_version</th>
+<th>index_id</th>
+<th>metric</th>
+<th>n_dim</th>
+<th>n_ref</th>
+<th>n_trees</th>
+<th>build_seed</th>
+<th>build_threads</th>
+<th>build_backend</th>
+<th>file_size</th>
+<th>file_mtime</th>
+<th>file_md5</th>
+<th>load_mode</th>
+<th>index_file</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>3</td>
+<td>0.3.0</td>
+<td>0</td>
+<td>annoy-20260327203934-c5f081efa033</td>
+<td>euclidean</td>
+<td>2</td>
+<td>4</td>
+<td>20</td>
+<td>77</td>
+<td>-1</td>
+<td>cpp</td>
+<td>1056</td>
+<td>2026-03-27T20:39:34Z</td>
+<td>c5f081efa03365a2af6692ec9950b0f9</td>
+<td>lazy</td>
+<td>ref.ann</td>
+</tr>
+<tr>
+<td>3</td>
+<td>0.3.0</td>
+<td>0</td>
+<td>annoy-20260327203934-c5f081efa033</td>
+<td>euclidean</td>
+<td>2</td>
+<td>4</td>
+<td>20</td>
+<td>77</td>
+<td>-1</td>
+<td>cpp</td>
+<td>1056</td>
+<td>2026-03-27T20:39:34Z</td>
+<td>c5f081efa03365a2af6692ec9950b0f9</td>
+<td>lazy</td>
+<td>ref.ann</td>
+</tr>
+<tr>
+<td>3</td>
+<td>0.3.0</td>
+<td>23</td>
+<td>annoy-20260327203934-c5f081efa033</td>
+<td>euclidean</td>
+<td>2</td>
+<td>4</td>
+<td>20</td>
+<td>77</td>
+<td>-1</td>
+<td>cpp</td>
+<td>1056</td>
+<td>2026-03-27T20:39:34Z</td>
+<td>c5f081efa03365a2af6692ec9950b0f9</td>
+<td>lazy</td>
+<td>ref.ann</td>
+</tr>
+</tbody>
+</table>
+<p>The most important fields operationally are:</p>
+<ul>
+<li><code>metric</code>, <code>n_dim</code>, and <code>n_ref</code>, which describe what the index represents</li>
+<li><code>file_size</code>, <code>file_mtime</code>, and <code>file_md5</code>, which summarize the current Annoy
+file</li>
+<li><code>index_file</code>, which records the expected basename of the <code>.ann</code> file</li>
+<li><code>index_id</code>, which gives the persisted artifact a stable identifier</li>
+</ul>
+<h2 id="sec:validate-before-you-use-a-persisted-index">Validate Before You Use a Persisted Index</h2>
+<p>The safest default is to validate a reopened or long-lived index before using
+it for important downstream work.</p>
+<pre><code class="language-r">validation &lt;- annoy_validate_index(
+  index,
+  strict = TRUE,
+  load = TRUE
+)
+
+validation$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">validation$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>load</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+</tbody>
+</table>
+<p>With <code>strict = TRUE</code>, any failed error-severity check stops immediately. With
+<code>load = TRUE</code>, validation also confirms that the index can actually be opened
+successfully.</p>
+<h2 id="sec:what-counts-as-an-error-versus-a-warning">What Counts as an Error Versus a Warning</h2>
+<p>Not every check has the same severity:</p>
+<ul>
+<li>checksum and file-size mismatches are treated as errors</li>
+<li>metric, dimension, and item-count mismatches are treated as errors</li>
+<li>file modification time is currently treated as a warning</li>
+</ul>
+<p>That distinction is visible in the validation report.</p>
+<h2 id="sec:reopen-the-index-as-a-separate-session-object">Reopen the Index as a Separate Session Object</h2>
+<p>In a later R session, you would normally reattach the persisted index with
+<code>annoy_open_index()</code> or <code>annoy_load_bigmatrix()</code>.</p>
+<pre><code class="language-r">reopened &lt;- annoy_open_index(
+  path = index$path,
+  load_mode = &quot;lazy&quot;
+)
+
+annoy_is_loaded(reopened)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">annoy_validate_index(reopened, strict = TRUE, load = TRUE)$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">annoy_is_loaded(reopened)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>This gives you a clean session-level controller around the same persisted
+files. The reopened object can now be searched, validated again, or explicitly
+closed.</p>
+<h2 id="sec:sharing-checklist">Sharing Checklist</h2>
+<p>When sharing an index with another user, machine, or later analysis step, keep
+the following artifacts together:</p>
+<ul>
+<li>the <code>.ann</code> file</li>
+<li>the <code>.meta</code> sidecar file</li>
+<li>any <code>bigmemory</code> descriptor files needed to reconstruct the reference or query
+workflow around the index</li>
+</ul>
+<p>In practice, it is best to think of the <code>.ann</code> and <code>.meta</code> files as one unit.</p>
+<h2 id="sec:simulate-sharing-by-copying-the-persisted-files">Simulate Sharing by Copying the Persisted Files</h2>
+<p>To mimic transferring an index to another location, we will copy both files
+into a separate directory and reopen the copy.</p>
+<pre><code class="language-r">shared_dir &lt;- tempfile(&quot;bigannoy-shared-copy-&quot;)
+dir.create(shared_dir, recursive = TRUE, showWarnings = FALSE)
+
+shared_index_path &lt;- file.path(shared_dir, basename(index$path))
+shared_metadata_path &lt;- file.path(shared_dir, basename(index$metadata_path))
+
+file.copy(index$path, shared_index_path, overwrite = TRUE)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">file.copy(index$metadata_path, shared_metadata_path, overwrite = TRUE)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">shared &lt;- annoy_open_index(
+  path = shared_index_path,
+  load_mode = &quot;lazy&quot;
+)
+
+shared_report &lt;- annoy_validate_index(
+  shared,
+  strict = TRUE,
+  load = TRUE
+)
+
+shared_report$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>This is the basic “ship the index and reopen it elsewhere” workflow.</p>
+<h2 id="sec:non-strict-validation-for-diagnostics">Non-Strict Validation for Diagnostics</h2>
+<p>Sometimes you do not want an immediate error. You want a report first so you
+can inspect what failed and decide whether to stop, rebuild, or repair the
+metadata.</p>
+<p>To demonstrate that path, we will deliberately corrupt the copied metadata by
+replacing the recorded checksum with a wrong value.</p>
+<pre><code class="language-r">bad_metadata &lt;- read.dcf(shared_metadata_path)
+bad_metadata[1L, &quot;file_md5&quot;] &lt;- &quot;corrupted&quot;
+write.dcf(as.data.frame(bad_metadata, stringsAsFactors = FALSE), file = shared_metadata_path)
+
+shared_bad &lt;- annoy_open_index(shared_index_path, load_mode = &quot;lazy&quot;)
+bad_report &lt;- annoy_validate_index(
+  shared_bad,
+  strict = FALSE,
+  load = FALSE
+)
+
+bad_report$valid
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">bad_report$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>FALSE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+</tbody>
+</table>
+<p>This pattern is especially helpful in higher-level tools that want to show a
+validation report instead of terminating immediately.</p>
+<h2 id="sec:strict-validation-as-a-gate">Strict Validation as a Gate</h2>
+<p>For production-style workflows, <code>strict = TRUE</code> is usually the better default
+because it turns a failed validation into an immediate hard stop.</p>
+<pre><code class="language-r">strict_error &lt;- tryCatch(
+  {
+    annoy_validate_index(shared_bad, strict = TRUE, load = FALSE)
+    NULL
+  },
+  error = function(e) conditionMessage(e)
+)
+
+strict_error
+</code></pre>
+<pre><code>#&gt; [1] &quot;Recorded file checksum matches the current Annoy file checksum.&quot;
+</code></pre>
+<p>The exact message may vary depending on which error-severity check fails first,
+but the key point is that the corrupted metadata is no longer silently accepted.</p>
+<h2 id="sec:a-common-sharing-pitfall-renaming-only-the-ann-file">A Common Sharing Pitfall: Renaming Only the .ann File</h2>
+<p>The metadata records the expected basename of the Annoy file in <code>index_file</code>.
+That means you should generally keep the <code>.ann</code> file and the <code>.meta</code> file
+paired and consistent.</p>
+<p>If you rename the <code>.ann</code> file without updating or regenerating the metadata,
+<code>annoy_open_index()</code> will reject the mismatch.</p>
+<pre><code class="language-r">renamed_path &lt;- file.path(shared_dir, &quot;renamed.ann&quot;)
+file.copy(shared_index_path, renamed_path, overwrite = TRUE)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">rename_error &lt;- tryCatch(
+  {
+    annoy_open_index(renamed_path, metadata_path = shared_metadata_path)
+    NULL
+  },
+  error = function(e) conditionMessage(e)
+)
+
+rename_error
+</code></pre>
+<pre><code>#&gt; [1] &quot;Annoy metadata does not match the supplied index file path&quot;
+</code></pre>
+<p>That guard is useful because it prevents accidentally pairing the wrong Annoy
+file with the wrong metadata file.</p>
+<h2 id="sec:recommended-sharing-pattern">Recommended Sharing Pattern</h2>
+<p>For practical collaboration, a good pattern is:</p>
+<ol>
+<li>build the index with <code>annoy_build_bigmatrix()</code></li>
+<li>keep the generated <code>.ann</code> file and <code>.meta</code> file together</li>
+<li>move or copy them as a pair</li>
+<li>reopen with <code>annoy_open_index()</code> or <code>annoy_load_bigmatrix()</code></li>
+<li>run <code>annoy_validate_index()</code> before important analysis</li>
+<li>only trust the index for downstream search once validation passes</li>
+</ol>
+<p>If your larger workflow depends on file-backed <code>bigmemory</code> data, keep the
+descriptor files alongside the matrices they describe as well.</p>
+<h2 id="sec:recap">Recap</h2>
+<p><code>bigANNOY</code> v3 makes persisted indexes safer to reuse and share by giving them:</p>
+<ul>
+<li>a sidecar metadata file</li>
+<li>a stable index identifier</li>
+<li>recorded file signatures and build settings</li>
+<li>explicit validation with strict and non-strict modes</li>
+</ul>
+<p>The practical takeaway is simple: treat the <code>.ann</code> file and the <code>.meta</code> file as
+a pair, reopen them intentionally, and validate before you trust them.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

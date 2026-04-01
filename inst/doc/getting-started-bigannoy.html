@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>Getting Started with bigANNOY</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>Getting Started with bigANNOY</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{Getting Started with bigANNOY}
+%\VignetteEncoding{UTF-8}
+-->
+<p><code>bigANNOY</code> is an approximate nearest-neighbour package for
+<code>bigmemory::big.matrix</code> data. It builds a persisted Annoy index from a
+reference matrix, searches that index with either self-search or external
+queries, and returns results in a shape aligned with <code>bigKNN</code>.</p>
+<p>This vignette walks through the first workflow most users need:</p>
+<ol>
+<li>create a small reference matrix</li>
+<li>build an index on disk</li>
+<li>run self-search and external-query search</li>
+<li>inspect the returned neighbours and distances</li>
+<li>reopen and validate the index in a later step</li>
+</ol>
+<p>The examples are intentionally small, but the same API is designed for larger
+file-backed <code>big.matrix</code> inputs.</p>
+<h2 id="sec:load-the-packages">Load the Packages</h2>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:create-a-small-reference-matrix">Create a Small Reference Matrix</h2>
+<p><code>bigANNOY</code> is built around <code>bigmemory::big.matrix</code>, so we will start from a
+dense matrix and convert it into a <code>big.matrix</code>.</p>
+<pre><code class="language-r">ref_dense &lt;- matrix(
+  c(
+    0.0, 0.1, 0.2, 0.3,
+    0.1, 0.0, 0.1, 0.2,
+    0.2, 0.1, 0.0, 0.1,
+    1.0, 1.1, 1.2, 1.3,
+    1.1, 1.0, 1.1, 1.2,
+    1.2, 1.1, 1.0, 1.1,
+    3.0, 3.1, 3.2, 3.3,
+    3.1, 3.0, 3.1, 3.2
+  ),
+  ncol = 4,
+  byrow = TRUE
+)
+
+ref_big &lt;- as.big.matrix(ref_dense)
+dim(ref_big)
+</code></pre>
+<pre><code>#&gt; [1] 8 4
+</code></pre>
+<p>The reference matrix has <code>r nrow(ref_dense)</code> rows and <code>r ncol(ref_dense)</code>
+columns. Each row is a candidate neighbour in the final search results.</p>
+<h2 id="sec:build-the-first-annoy-index">Build the First Annoy Index</h2>
+<p><code>annoy_build_bigmatrix()</code> streams the reference rows into a persisted Annoy
+index and writes a sidecar metadata file next to it.</p>
+<pre><code class="language-r">index_path &lt;- tempfile(fileext = &quot;.ann&quot;)
+
+index &lt;- annoy_build_bigmatrix(
+  ref_big,
+  path = index_path,
+  n_trees = 20L,
+  metric = &quot;euclidean&quot;,
+  seed = 123L,
+  load_mode = &quot;lazy&quot;
+)
+
+index
+</code></pre>
+<pre><code>#&gt; &lt;bigannoy_index&gt;
+#&gt;   path: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/fileb1f61d3b7074.ann
+#&gt;   metadata: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/fileb1f61d3b7074.ann.meta
+#&gt;   index_id: annoy-20260327203933-d4a614637b45
+#&gt;   metric: euclidean
+#&gt;   trees: 20
+#&gt;   items: 8
+#&gt;   dimension: 4
+#&gt;   build_seed: 123
+#&gt;   build_threads: -1
+#&gt;   build_backend: cpp
+#&gt;   load_mode: lazy
+#&gt;   loaded: FALSE
+#&gt;   file_size: 2816
+#&gt;   file_md5: d4a614637b45839a9eb126d130a96397
+#&gt;   prefault: FALSE
+</code></pre>
+<p>A few details are worth noticing:</p>
+<ul>
+<li>the Annoy index lives on disk at <code>index$path</code></li>
+<li>metadata is written to <code>index$metadata_path</code></li>
+<li><code>load_mode = &quot;lazy&quot;</code> means the object is initially metadata-only</li>
+<li>the native handle is loaded automatically on first search</li>
+</ul>
+<p>You can check the current loaded state directly.</p>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<h2 id="sec:run-a-self-search">Run a Self-Search</h2>
+<p>With <code>query = NULL</code>, <code>annoy_search_bigmatrix()</code> searches the indexed reference
+rows against themselves. In self-search mode, the nearest neighbour for each
+row is another row, not the row itself.</p>
+<pre><code class="language-r">self_result &lt;- annoy_search_bigmatrix(
+  index,
+  k = 2L,
+  search_k = 100L
+)
+
+self_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">2</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">1</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">2</td>
+<td align="right">1</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+<tr>
+<td align="right">8</td>
+<td align="right">4</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td align="right">4</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(self_result$distance, 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.346</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.200</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.346</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.346</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.200</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">0.346</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">4.000</td>
+</tr>
+<tr>
+<td align="right">0.200</td>
+<td align="right">3.904</td>
+</tr>
+</tbody>
+</table>
+<p>Because the first search loads the lazy index, the handle is now available for
+reuse.</p>
+<pre><code class="language-r">annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>The result object follows the same high-level shape as <code>bigKNN</code>:</p>
+<pre><code class="language-r">str(self_result, max.level = 1)
+</code></pre>
+<pre><code>#&gt; List of 8
+#&gt;  $ index   : int [1:8, 1:2] 2 1 2 5 4 5 8 7 3 3 ...
+#&gt;  $ distance: num [1:8, 1:2] 0.2 0.2 0.2 0.2 0.2 ...
+#&gt;  $ k       : int 2
+#&gt;  $ metric  : chr &quot;euclidean&quot;
+#&gt;  $ n_ref   : int 8
+#&gt;  $ n_query : int 8
+#&gt;  $ exact   : logi FALSE
+#&gt;  $ backend : chr &quot;annoy&quot;
+</code></pre>
+<p>In particular:</p>
+<ul>
+<li><code>index</code> is a 1-based integer matrix</li>
+<li><code>distance</code> is a double matrix</li>
+<li><code>k</code>, <code>metric</code>, <code>n_ref</code>, and <code>n_query</code> describe the search</li>
+<li><code>exact</code> is always <code>FALSE</code> for <code>bigANNOY</code></li>
+<li><code>backend</code> is <code>&quot;annoy&quot;</code></li>
+</ul>
+<h2 id="sec:search-with-an-external-query-matrix">Search with an External Query Matrix</h2>
+<p>External queries are often the more common workflow in practice. Here we build
+a small dense query matrix with rows close to the first, middle, and final
+clusters in the reference data.</p>
+<pre><code class="language-r">query_dense &lt;- matrix(
+  c(
+    0.05, 0.05, 0.15, 0.25,
+    1.05, 1.05, 1.10, 1.25,
+    3.05, 3.05, 3.15, 3.25
+  ),
+  ncol = 4,
+  byrow = TRUE
+)
+
+query_result &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_dense,
+  k = 3L,
+  search_k = 100L
+)
+
+query_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+<td align="right">3</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+<td align="right">6</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td align="right">8</td>
+<td align="right">4</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(query_result$distance, 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.100</td>
+<td align="right">0.100</td>
+<td align="right">0.265</td>
+</tr>
+<tr>
+<td align="right">0.087</td>
+<td align="right">0.132</td>
+<td align="right">0.240</td>
+</tr>
+<tr>
+<td align="right">0.100</td>
+<td align="right">0.100</td>
+<td align="right">3.951</td>
+</tr>
+</tbody>
+</table>
+<p>The three query rows each return three approximate neighbours from the indexed
+reference matrix. For small examples like this one, the results will typically
+look exact, but the important point is that the API stays the same for larger
+problems where approximate search is preferable.</p>
+<h2 id="sec:tune-the-main-search-controls">Tune the Main Search Controls</h2>
+<p>Two arguments matter most when you begin tuning:</p>
+<ul>
+<li><code>n_trees</code> controls index quality and index size at build time</li>
+<li><code>search_k</code> controls search effort at query time</li>
+</ul>
+<p>As a starting point:</p>
+<ul>
+<li>increase <code>search_k</code> first if recall looks too low</li>
+<li>rebuild with more <code>n_trees</code> when query-time tuning alone is not enough</li>
+<li>keep <code>metric = &quot;euclidean&quot;</code> when you want the most direct comparison with
+<code>bigKNN</code></li>
+</ul>
+<p>The package also supports <code>&quot;angular&quot;</code>, <code>&quot;manhattan&quot;</code>, and <code>&quot;dot&quot;</code> metrics,
+but Euclidean is usually the easiest place to begin.</p>
+<h2 id="sec:stream-results-into-big-matrix-outputs">Stream Results into big.matrix Outputs</h2>
+<p>For larger workloads, you may not want to keep neighbour matrices in ordinary
+R memory. <code>bigANNOY</code> can write directly into destination <code>big.matrix</code> objects.</p>
+<pre><code class="language-r">index_out &lt;- big.matrix(nrow(query_dense), 2L, type = &quot;integer&quot;)
+distance_out &lt;- big.matrix(nrow(query_dense), 2L, type = &quot;double&quot;)
+
+streamed &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_dense,
+  k = 2L,
+  xpIndex = index_out,
+  xpDistance = distance_out
+)
+
+bigmemory::as.matrix(index_out)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">5</td>
+<td align="right">4</td>
+</tr>
+<tr>
+<td align="right">7</td>
+<td align="right">8</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(bigmemory::as.matrix(distance_out), 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.100</td>
+<td align="right">0.100</td>
+</tr>
+<tr>
+<td align="right">0.087</td>
+<td align="right">0.132</td>
+</tr>
+<tr>
+<td align="right">0.100</td>
+<td align="right">0.100</td>
+</tr>
+</tbody>
+</table>
+<p>The returned object still reports the same metadata, but the actual neighbour
+matrices live in the destination <code>big.matrix</code> containers.</p>
+<h2 id="sec:reopen-and-validate-a-persisted-index">Reopen and Validate a Persisted Index</h2>
+<p>One of the main v3 improvements is explicit index lifecycle support. You can
+close a loaded handle, reopen the same index from disk, and validate its
+metadata before reuse.</p>
+<pre><code class="language-r">annoy_close_index(index)
+annoy_is_loaded(index)
+</code></pre>
+<pre><code>#&gt; [1] FALSE
+</code></pre>
+<pre><code class="language-r">reopened &lt;- annoy_open_index(index$path, load_mode = &quot;eager&quot;)
+annoy_is_loaded(reopened)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<p>Validation checks the recorded metadata against the current Annoy file and can
+also verify that the index loads successfully.</p>
+<pre><code class="language-r">validation &lt;- annoy_validate_index(reopened, strict = TRUE, load = TRUE)
+
+validation$valid
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">validation$checks[, c(&quot;check&quot;, &quot;passed&quot;, &quot;severity&quot;)]
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>check</th>
+<th>passed</th>
+<th>severity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>index_file</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>metric</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>dimensions</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>items</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_size</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_md5</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+<tr>
+<td>file_mtime</td>
+<td>TRUE</td>
+<td>warning</td>
+</tr>
+<tr>
+<td>load</td>
+<td>TRUE</td>
+<td>error</td>
+</tr>
+</tbody>
+</table>
+<p>This is especially helpful when you want to reuse an index across sessions or
+share the <code>.ann</code> file and its <code>.meta</code> sidecar with someone else.</p>
+<h2 id="sec:what-inputs-are-accepted">What Inputs Are Accepted?</h2>
+<p>For the quick start above we used:</p>
+<ul>
+<li>a <code>big.matrix</code> reference</li>
+<li>a dense matrix query</li>
+<li>in-memory <code>big.matrix</code> destinations for streamed outputs</li>
+</ul>
+<p>The package also accepts:</p>
+<ul>
+<li>external pointers to <code>big.matrix</code> objects</li>
+<li><code>big.matrix</code> descriptor objects</li>
+<li>descriptor file paths</li>
+<li><code>query = NULL</code> for self-search</li>
+</ul>
+<p>That broader file-backed workflow is covered in the dedicated vignette on
+<code>bigmemory</code> persistence and descriptors.</p>
+<h2 id="sec:recap">Recap</h2>
+<p>You have now seen the full first-run workflow:</p>
+<ol>
+<li>create a <code>big.matrix</code> reference</li>
+<li>build a persisted Annoy index</li>
+<li>search it in self-search and external-query modes</li>
+<li>stream results into destination <code>big.matrix</code> objects when needed</li>
+<li>reopen, validate, and reuse the index</li>
+</ol>
+<p>From here, the most useful next steps are:</p>
+<ul>
+<li><em>Persistent Indexes and Lifecycle</em> for eager/lazy loading and explicit close
+and reopen workflows</li>
+<li><em>File-Backed bigmemory Workflows</em> for descriptor files and on-disk matrices</li>
+<li><em>Benchmarking Recall and Latency</em> for <code>benchmark_annoy_bigmatrix()</code> and
+<code>benchmark_annoy_recall_suite()</code></li>
+</ul>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>

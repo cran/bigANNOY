@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+<meta name="generator" content="litedown 0.9">
+<title>File-Backed bigmemory Workflows</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/default.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xiee/utils@1.14.24/css/prism-xcode.min.css">
+</head>
+<body>
+<div class="frontmatter">
+<div class="title"><h1>File-Backed bigmemory Workflows</h1></div>
+</div>
+<div class="body">
+<!--
+%\VignetteEngine{litedown::vignette}
+%\VignetteIndexEntry{File-Backed bigmemory Workflows}
+%\VignetteEncoding{UTF-8}
+-->
+<p>One of the main goals of <code>bigANNOY</code> is to work comfortably with <code>bigmemory</code>
+data that already lives on disk. Instead of forcing a large reference matrix
+through dense in-memory copies, the package can build and query Annoy indexes
+directly from file-backed <code>big.matrix</code> objects and their descriptors.</p>
+<p>This vignette focuses on the most common disk-oriented workflows:</p>
+<ul>
+<li>building from a file-backed reference matrix</li>
+<li>querying with descriptor objects and descriptor file paths</li>
+<li>streaming neighbour results into file-backed destination matrices</li>
+<li>working with separated-column <code>big.matrix</code> query layouts</li>
+</ul>
+<h2 id="sec:load-the-packages">Load the Packages</h2>
+<pre><code class="language-r">library(bigANNOY)
+library(bigmemory)
+</code></pre>
+<h2 id="sec:create-a-small-file-backed-workspace">Create a Small File-Backed Workspace</h2>
+<p>For reproducibility, we will create all backing files inside a temporary
+directory. In real work this would usually be a project directory or a shared
+data location.</p>
+<pre><code class="language-r">workspace_dir &lt;- tempfile(&quot;bigannoy-filebacked-&quot;)
+dir.create(workspace_dir, recursive = TRUE, showWarnings = FALSE)
+
+make_filebacked_matrix &lt;- function(values, type, backingpath, name) {
+  bm &lt;- filebacked.big.matrix(
+    nrow = nrow(values),
+    ncol = ncol(values),
+    type = type,
+    backingfile = sprintf(&quot;%s.bin&quot;, name),
+    descriptorfile = sprintf(&quot;%s.desc&quot;, name),
+    backingpath = backingpath
+  )
+  bm[,] &lt;- values
+  bm
+}
+</code></pre>
+<h2 id="sec:build-a-file-backed-reference-matrix">Build a File-Backed Reference Matrix</h2>
+<p>We will create a reference dataset and store it in a file-backed
+<code>big.matrix</code>. The corresponding descriptor file is what lets later R sessions
+reattach to the same on-disk data.</p>
+<pre><code class="language-r">ref_dense &lt;- matrix(
+  c(
+    0.0, 0.0,
+    5.0, 0.0,
+    0.0, 5.0,
+    5.0, 5.0,
+    9.0, 9.0
+  ),
+  ncol = 2,
+  byrow = TRUE
+)
+
+ref_fb &lt;- make_filebacked_matrix(
+  values = ref_dense,
+  type = &quot;double&quot;,
+  backingpath = workspace_dir,
+  name = &quot;ref&quot;
+)
+
+ref_desc &lt;- describe(ref_fb)
+ref_desc_path &lt;- file.path(workspace_dir, &quot;ref.desc&quot;)
+
+file.exists(ref_desc_path)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">dim(ref_fb)
+</code></pre>
+<pre><code>#&gt; [1] 5 2
+</code></pre>
+<p>At this point we have:</p>
+<ul>
+<li>a file-backed data file at <code>ref.bin</code></li>
+<li>a descriptor file at <code>ref.desc</code></li>
+<li>a <code>big.matrix</code> object currently attached in this R session</li>
+</ul>
+<h2 id="sec:build-an-annoy-index-from-a-descriptor-path">Build an Annoy Index from a Descriptor Path</h2>
+<p>The simplest persisted workflow is to build directly from the descriptor file
+path instead of from the live <code>big.matrix</code> object. That mirrors how later
+sessions typically work.</p>
+<pre><code class="language-r">index_path &lt;- file.path(workspace_dir, &quot;ref.ann&quot;)
+
+index &lt;- annoy_build_bigmatrix(
+  x = ref_desc_path,
+  path = index_path,
+  n_trees = 25L,
+  metric = &quot;euclidean&quot;,
+  seed = 99L,
+  load_mode = &quot;lazy&quot;
+)
+
+index
+</code></pre>
+<pre><code>#&gt; &lt;bigannoy_index&gt;
+#&gt;   path: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-filebacked-b1f658a0aee9/ref.ann
+#&gt;   metadata: /var/folders/h9/npmqbtmx4wlblg4wks47yj5c0000gn/T//RtmpBEyDSE/bigannoy-filebacked-b1f658a0aee9/ref.ann.meta
+#&gt;   index_id: annoy-20260327203933-c2eab887babb
+#&gt;   metric: euclidean
+#&gt;   trees: 25
+#&gt;   items: 5
+#&gt;   dimension: 2
+#&gt;   build_seed: 99
+#&gt;   build_threads: -1
+#&gt;   build_backend: cpp
+#&gt;   load_mode: lazy
+#&gt;   loaded: FALSE
+#&gt;   file_size: 2496
+#&gt;   file_md5: c2eab887babb44656824ba64e545d6c9
+#&gt;   prefault: FALSE
+</code></pre>
+<p>This pattern is useful because the build call no longer depends on a
+particular in-memory object being alive. As long as the descriptor can be
+reattached, the reference matrix can be used.</p>
+<h2 id="sec:accepted-file-oriented-input-forms">Accepted File-Oriented Input Forms</h2>
+<p>For <code>x</code>, <code>query</code>, <code>xpIndex</code>, and <code>xpDistance</code>, <code>bigANNOY</code> accepts several
+<code>bigmemory</code>-oriented forms:</p>
+<ul>
+<li>a live <code>big.matrix</code></li>
+<li>an external pointer to a <code>big.matrix</code></li>
+<li>a <code>big.matrix.descriptor</code> object</li>
+<li>a descriptor file path</li>
+</ul>
+<p>For queries only, a dense numeric matrix is also accepted.</p>
+<p>That flexibility matters most in persisted workflows where one part of the
+pipeline writes descriptors and another part reattaches them later.</p>
+<h2 id="sec:query-with-a-file-backed-big-matrix">Query with a File-Backed big.matrix</h2>
+<p>Now we will create a file-backed query matrix and search the persisted Annoy
+index against it.</p>
+<pre><code class="language-r">query_dense &lt;- matrix(
+  c(
+    0.2, 0.1,
+    4.7, 5.1
+  ),
+  ncol = 2,
+  byrow = TRUE
+)
+
+query_fb &lt;- make_filebacked_matrix(
+  values = query_dense,
+  type = &quot;double&quot;,
+  backingpath = workspace_dir,
+  name = &quot;query&quot;
+)
+
+query_result_big &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_fb,
+  k = 2L,
+  search_k = 100L
+)
+
+query_result_big$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(query_result_big$distance, 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.224</td>
+<td align="right">4.801</td>
+</tr>
+<tr>
+<td align="right">0.316</td>
+<td align="right">4.701</td>
+</tr>
+</tbody>
+</table>
+<p>The query matrix itself is file-backed, but the search call looks the same as
+it would for an in-memory <code>big.matrix</code>.</p>
+<h2 id="sec:query-with-a-descriptor-object-and-a-descriptor-path">Query with a Descriptor Object and a Descriptor Path</h2>
+<p>The same persisted query data can be supplied through its descriptor object or
+through the descriptor file path. This is often the most convenient way to
+reattach query data across sessions.</p>
+<pre><code class="language-r">query_desc &lt;- describe(query_fb)
+query_desc_path &lt;- file.path(workspace_dir, &quot;query.desc&quot;)
+
+query_result_desc &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_desc,
+  k = 2L,
+  search_k = 100L
+)
+
+query_result_path &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_desc_path,
+  k = 2L,
+  search_k = 100L
+)
+
+query_result_desc$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">query_result_path$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<p>These should match the result obtained from the live <code>big.matrix</code> query.</p>
+<pre><code class="language-r">identical(query_result_big$index, query_result_desc$index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">identical(query_result_big$index, query_result_path$index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">all.equal(query_result_big$distance, query_result_desc$distance)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:stream-results-into-file-backed-destination-matrices">Stream Results into File-Backed Destination Matrices</h2>
+<p>Large search results can be expensive to keep in ordinary R memory. To avoid
+that, <code>bigANNOY</code> can stream neighbour ids and distances directly into
+destination <code>big.matrix</code> objects.</p>
+<p>For file-backed workflows, this means you can keep both the inputs and the
+outputs on disk.</p>
+<pre><code class="language-r">index_store &lt;- filebacked.big.matrix(
+  nrow = nrow(query_dense),
+  ncol = 2L,
+  type = &quot;integer&quot;,
+  backingfile = &quot;nn_index.bin&quot;,
+  descriptorfile = &quot;nn_index.desc&quot;,
+  backingpath = workspace_dir
+)
+
+distance_store &lt;- filebacked.big.matrix(
+  nrow = nrow(query_dense),
+  ncol = 2L,
+  type = &quot;double&quot;,
+  backingfile = &quot;nn_distance.bin&quot;,
+  descriptorfile = &quot;nn_distance.desc&quot;,
+  backingpath = workspace_dir
+)
+
+streamed_result &lt;- annoy_search_bigmatrix(
+  index,
+  query = query_desc,
+  k = 2L,
+  xpIndex = describe(index_store),
+  xpDistance = file.path(workspace_dir, &quot;nn_distance.desc&quot;)
+)
+
+bigmemory::as.matrix(index_store)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(bigmemory::as.matrix(distance_store), 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.224</td>
+<td align="right">4.801</td>
+</tr>
+<tr>
+<td align="right">0.316</td>
+<td align="right">4.701</td>
+</tr>
+</tbody>
+</table>
+<p>The important practical details are:</p>
+<ul>
+<li><code>xpIndex</code> must be integer-compatible</li>
+<li><code>xpDistance</code> must be double-compatible</li>
+<li>both destination matrices must have shape <code>n_query x k</code></li>
+<li><code>xpDistance</code> can only be supplied when <code>xpIndex</code> is also supplied</li>
+</ul>
+<h2 id="sec:reattach-the-output-files-later">Reattach the Output Files Later</h2>
+<p>Because the result matrices are file-backed, they can be reattached later in
+the same way as any other <code>bigmemory</code> artifact.</p>
+<pre><code class="language-r">index_store_again &lt;- attach.big.matrix(file.path(workspace_dir, &quot;nn_index.desc&quot;))
+distance_store_again &lt;- attach.big.matrix(file.path(workspace_dir, &quot;nn_distance.desc&quot;))
+
+bigmemory::as.matrix(index_store_again)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(bigmemory::as.matrix(distance_store_again), 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.224</td>
+<td align="right">4.801</td>
+</tr>
+<tr>
+<td align="right">0.316</td>
+<td align="right">4.701</td>
+</tr>
+</tbody>
+</table>
+<p>That is useful in longer pipelines where one step performs ANN search and a
+later step consumes the neighbour graph or distance matrix.</p>
+<h2 id="sec:separated-column-query-matrices">Separated-Column Query Matrices</h2>
+<p><code>bigANNOY</code> also supports separated-column <code>big.matrix</code> layouts. These are not
+necessarily file-backed, but they are common in <code>bigmemory</code> workflows and are
+worth knowing about because they use a different memory layout from the usual
+contiguous matrix case.</p>
+<pre><code class="language-r">query_sep &lt;- big.matrix(
+  nrow = nrow(query_dense),
+  ncol = ncol(query_dense),
+  type = &quot;double&quot;,
+  separated = TRUE
+)
+query_sep[,] &lt;- query_dense
+
+sep_result &lt;- annoy_search_bigmatrix(
+  index,
+  query = describe(query_sep),
+  k = 2L,
+  search_k = 100L
+)
+
+sep_result$index
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">1</td>
+<td align="right">2</td>
+</tr>
+<tr>
+<td align="right">4</td>
+<td align="right">3</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-r">round(sep_result$distance, 3)
+</code></pre>
+<table>
+<tbody>
+<tr>
+<td align="right">0.224</td>
+<td align="right">4.801</td>
+</tr>
+<tr>
+<td align="right">0.316</td>
+<td align="right">4.701</td>
+</tr>
+</tbody>
+</table>
+<p>For the same query values, the separated-column result should match the
+ordinary file-backed query result.</p>
+<pre><code class="language-r">identical(sep_result$index, query_result_big$index)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<pre><code class="language-r">all.equal(sep_result$distance, query_result_big$distance)
+</code></pre>
+<pre><code>#&gt; [1] TRUE
+</code></pre>
+<h2 id="sec:persisted-reference-persisted-index-persisted-outputs">Persisted Reference, Persisted Index, Persisted Outputs</h2>
+<p>Taken together, the main file-backed pattern looks like this:</p>
+<ol>
+<li>store the reference data in a file-backed <code>big.matrix</code></li>
+<li>keep the descriptor alongside the backing file</li>
+<li>build the Annoy index from the descriptor path</li>
+<li>query using either a live <code>big.matrix</code>, a descriptor object, or a
+descriptor path</li>
+<li>write neighbour results into file-backed destination matrices when result
+size matters</li>
+</ol>
+<p>This is often the most practical way to use <code>bigANNOY</code> in large-data settings,
+because every major artifact in the workflow can be reopened later.</p>
+<h2 id="sec:practical-tips">Practical Tips</h2>
+<ul>
+<li>Keep descriptor files with their corresponding backing files.</li>
+<li>Keep the <code>.ann</code> file with its <code>.meta</code> sidecar file.</li>
+<li>Use descriptor paths when you want to decouple one R session from another.</li>
+<li>Use streamed outputs when <code>n_query x k</code> is too large to hold comfortably in
+ordinary R matrices.</li>
+<li>Use the lifecycle helpers from the persistence vignette when you want to
+reopen and validate the Annoy index itself across sessions.</li>
+</ul>
+<h2 id="sec:recap">Recap</h2>
+<p>This vignette covered the main <code>bigmemory</code> persistence features in <code>bigANNOY</code>:</p>
+<ul>
+<li>file-backed reference matrices</li>
+<li>descriptor-object and descriptor-path queries</li>
+<li>streamed file-backed outputs</li>
+<li>reattachment of persisted outputs</li>
+<li>separated-column query support</li>
+</ul>
+<p>The natural next vignette after this one is <em>Benchmarking Recall and Latency</em>,
+which shows how to evaluate these workflows against runtime and quality
+targets.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js" defer></script>
+</body>
+</html>
